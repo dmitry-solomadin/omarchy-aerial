@@ -154,16 +154,32 @@ Item {
                     onToggled: AerialStore.setCaptions(!AerialStore.captions)
                 }
 
-                // Only with a lock screen and design that can actually play it.
                 ColumnLayout {
                     objectName: "lockSection"
                     Layout.fillWidth: true
-                    visible: AerialStore.lockAvailable
+                    visible: AerialStore.lockScreen !== ""
                     spacing: Style.space(8)
 
                     Divider {}
                     SectionHeading { text: column.s.t("settings.lockScreen") }
+                    SegmentedControl {
+                        objectName: "lockChoice"
+                        objectNamePrefix: "lockChoice_"
+                        Layout.fillWidth: true
+                        activeFocusOnTab: false
+                        enabled: !AerialStore.lockSwitching
+                        options: {
+                            const options = [{value: "omarchy", label: column.s.t("lockScreen.omarchy")}]
+                            if (AerialStore.explorerInstalled) options.push({value: "explorer", label: column.s.t("lockScreen.explorer")})
+                            if (AerialStore.lockPlayerAvailable) options.push({value: "aerial", label: column.s.t("lockScreen.aerial")})
+                            return options
+                        }
+                        value: AerialStore.lockScreen
+                        onActivated: value => AerialStore.setLockScreen(value)
+                    }
+                    // Only with Explorer, and a design that can actually play it.
                     SwitchRow {
+                        visible: AerialStore.lockScreen === "explorer" && AerialStore.lockAvailable
                         text: column.s.t("settings.lockVideo")
                         switchName: "lockVideoToggle"
                         checked: AerialStore.lockVideoOn

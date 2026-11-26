@@ -32,7 +32,11 @@ Usage: aerial <command>
   uninstall         Go back to the stock screensaver, keeping downloaded clips
   status            Show what is installed and downloaded
   lock status|on|off|follow FILE|sync
-                    Play clips on the lock screen, where the lock design supports video
+                    Play clips through Lock Screen Explorer, where its design supports video
+  lock-screen status|use omarchy|explorer|aerial
+                    Choose which lock screen is active
+  lock-screen recover
+                    Go back to Omarchy's lock screen from a terminal, if Aerial's fails
 USAGE
 }
 
@@ -205,10 +209,9 @@ validate_bindings() {
 }
 
 install_bindings() {
+  local block
   [[ -f $BINDINGS ]] || return 0
-  cp "$BINDINGS" "$BINDINGS.bak.$(date +%s)"
-  remove_bindings
-  cat >>"$BINDINGS" <<LUA
+  block=$(cat <<LUA
 $BINDINGS_BEGIN
 o.bind("SUPER + ALT + A", "Aerial", "omarchy-shell io.github.dmitry-solomadin.aerial open")
 o.bind("SUPER + ALT + Z", "Start screensaver", "$ROOT/bin/aerial start force")
@@ -218,6 +221,11 @@ o.bind("SUPER + ALT + Z", "Start screensaver", "$ROOT/bin/aerial start force")
 o.window({ title = "^Aerial\$" }, { float = true, center = true, size = "min(window_w,monitor_w*0.9) min(window_h,monitor_h*0.9)" })
 $BINDINGS_END
 LUA
+)
+  [[ $(sed -n "/^$BINDINGS_BEGIN\$/,/^$BINDINGS_END\$/p" "$BINDINGS") == "$block" ]] && return 0
+  cp "$BINDINGS" "$BINDINGS.bak.$(date +%s)"
+  remove_bindings
+  printf '%s\n' "$block" >>"$BINDINGS"
   validate_bindings
 }
 
@@ -232,6 +240,11 @@ $PROFILE_END
 PROFILE
 
   install_bindings
+
+  # Writing there reloads plugins, which isn't safe under a live lock.
+  if [[ $(timeout 3 omarchy-shell lock isLocked 2>/dev/null) != true ]]; then
+    install_lock_plugin
+  fi
 
   mkdir -p "$(dirname "$CONFIG")"
   mkdir -p "$HOME/.local/bin"
@@ -262,7 +275,17 @@ SETTINGS
 }
 
 cmd_uninstall() {
+  # Removing Aerial's lock screen while it's active would leave nothing to lock with,
+  # so this goes back to the lock that was active before it.
+  if [[ $(lock_screen_current 2>/dev/null) == aerial ]]; then
+    local before
+    before=$(cat "$STATE/lock-before-aerial" 2>/dev/null)
+    [[ $before == explorer ]] || before=omarchy
+    lock_screen_use "$before" >/dev/null 2>&1 || lock_screen_use omarchy || return 1
+  fi
+  rm -f "$STATE/lock-before-aerial"
   lock_enabled && lock_off
+  rm -rf "${PLUGINS_DIR:?}/${LOCK_PLUGIN_ID:?}"
   remove_profile_lines
   remove_bindings
   validate_bindings
@@ -414,6 +437,239 @@ lock_sync() {
   fi
 }
 
+# ---- Which lock screen is active. The stock one is always available. Explorer is
+# offered if it's installed, and Aerial's own is in lock/. It has its own manifest
+# because the shell only treats a lock screen as an authentication service through
+# clonedFrom, and that would rule out keeping the stock one if it were on Aerial's.
+#
+# It's copied into the plugins folder at install, and stays there disabled until
+# chosen. A copy, since a lock plugin that vanishes with this folder would leave
+# nothing able to lock the screen. At install, since writing there makes the shell
+# reload every plugin, which would close windows and stop downloads during a switch.
+
+LOCK_PLUGIN_ID=io.github.dmitry-solomadin.aerial-lock
+EXPLORER_PLUGIN_ID=io.github.sirjul1337.lock-explorer
+PLUGINS_DIR="$HOME/.config/omarchy/plugins"
+SHELL_CONFIG="$HOME/.config/omarchy/shell.json"
+
+# The window reads the reason from the JSON line.
+lock_screen_fail() {
+  jq -cn --arg message "$1" '{event: "error", message: $message}'
+  echo "aerial: $1" >&2
+  return 1
+}
+
+# omarchy, explorer, aerial, another lock plugin's id, or none.
+lock_screen_current() {
+  local list
+  list=$(omarchy plugin list --json 2>/dev/null) || return 1
+  jq -er --arg aerial "$LOCK_PLUGIN_ID" --arg explorer "$EXPLORER_PLUGIN_ID" '
+    [.[] | select(.enabled and .clonedFrom == "omarchy.lock") | .id] as $clones
+    | if ($clones | index($aerial)) then "aerial"
+      elif ($clones | index($explorer)) then "explorer"
+      elif ($clones | length) > 0 then $clones[0]
+      elif any(.[]; .id == "omarchy.lock" and .enabled) then "omarchy"
+      else "none" end' <<<"$list"
+}
+
+lock_screen_status() {
+  local current list explorer=false multimedia=false
+  current=$(lock_screen_current) || current=""
+  list=$(omarchy plugin list --json 2>/dev/null) || list="[]"
+  jq -e --arg id "$EXPLORER_PLUGIN_ID" 'any(.[]; .id == $id)' <<<"$list" >/dev/null 2>&1 && explorer=true
+  [[ -f ${AERIAL_QT_QML_DIR:-/usr/lib/qt6/qml}/QtMultimedia/qmldir ]] && multimedia=true
+  jq -cn --arg current "$current" --argjson explorer "$explorer" --argjson multimedia "$multimedia" \
+    '{current: $current, explorerInstalled: $explorer, multimedia: $multimedia}'
+}
+
+# The shell drops a lock plugin's entry from shell.json when it's disabled, and that
+# entry is where its settings live, so they're kept aside to put back later.
+stash_plugin_entry() {
+  local entry
+  entry=$(jq -c --arg id "$1" '[.plugins[]? | select(.id == $id)][0] // empty' "$SHELL_CONFIG" 2>/dev/null)
+  [[ -n $entry ]] || return 0
+  mkdir -p "$STATE"
+  printf '%s\n' "$entry" >"$STATE/lock-plugin-$1.json"
+}
+
+restore_plugin_entry() {
+  local id=$1 stash="$STATE/lock-plugin-$1.json" merged
+  [[ -s $stash ]] || return 0
+  for _ in {1..30}; do
+    jq -e --arg id "$id" 'any(.plugins[]?; .id == $id)' "$SHELL_CONFIG" >/dev/null 2>&1 && break
+    sleep 0.1
+  done
+  merged=$(mktemp "$SHELL_CONFIG.XXXXXX") || return 1
+  if jq --arg id "$id" --slurpfile stash "$stash" '(.plugins[]? | select(.id == $id)) |= ($stash[0] + .)' "$SHELL_CONFIG" >"$merged"; then
+    chmod --reference="$SHELL_CONFIG" "$merged"
+    mv "$merged" "$SHELL_CONFIG"
+    rm -f "$stash"
+  else
+    rm -f "$merged"
+    return 1
+  fi
+}
+
+LOCK_PLUGIN_WRITTEN=""
+install_lock_plugin() {
+  local fresh="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.new"
+  diff -rq "$ROOT/lock" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" >/dev/null 2>&1 && return 0
+  mkdir -p "$PLUGINS_DIR"
+  rm -rf "${fresh:?}"
+  cp -rL "$ROOT/lock" "$fresh" || return 1
+  rm -rf "${PLUGINS_DIR:?}/${LOCK_PLUGIN_ID:?}"
+  mv "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID"
+  LOCK_PLUGIN_WRITTEN=1
+}
+
+lock_plugin_known() {
+  omarchy plugin list --json 2>/dev/null | jq -e --arg id "$LOCK_PLUGIN_ID" 'any(.[]; .id == $id)' >/dev/null
+}
+
+# True once the lock that was asked for is the one answering. Another can still hold
+# the shell's lock command while it goes away, and locking must reach the right one.
+lock_answers() {
+  local wanted
+  case $1 in
+  aerial) wanted='.aerial == true' ;;
+  explorer) wanted='.design != null' ;;
+  *) wanted='(.aerial != true) and (.design == null)' ;;
+  esac
+  for _ in {1..80}; do
+    timeout 2 omarchy-shell lock status 2>/dev/null | jq -e ".passwordPam == true and $wanted" >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+lock_screen_use() {
+  local target=${1:-} previous id clones
+  case $target in
+  omarchy | explorer | aerial) ;;
+  *) usage >&2; return 2 ;;
+  esac
+
+  # Plugins reloading under a live lock can tear it down.
+  [[ $(timeout 3 omarchy-shell lock isLocked 2>/dev/null) == true ]] &&
+    { lock_screen_fail "the lock screen can't be changed while the session is locked"; return 1; }
+  previous=$(lock_screen_current) || { lock_screen_fail "the shell didn't answer"; return 1; }
+  [[ $previous == "$target" ]] && return 0
+
+  if [[ $target == explorer ]] && ! omarchy plugin list --json 2>/dev/null | jq -e --arg id "$EXPLORER_PLUGIN_ID" 'any(.[]; .id == $id)' >/dev/null; then
+    lock_screen_fail "Lock Screen Explorer isn't installed"
+    return 1
+  fi
+  if [[ $target == aerial ]]; then
+    [[ -f ${AERIAL_QT_QML_DIR:-/usr/lib/qt6/qml}/QtMultimedia/qmldir ]] ||
+      { lock_screen_fail "playing clips needs the qt6-multimedia package"; return 1; }
+    install_lock_plugin || { lock_screen_fail "couldn't install the lock screen"; return 1; }
+    # A new copy makes the shell reload every plugin shortly after. Going on before
+    # that finishes would test the old copy, and then the reload would load the new one.
+    [[ -n $LOCK_PLUGIN_WRITTEN ]] && sleep 1
+    if ! lock_plugin_known; then
+      omarchy-shell shell rescanPlugins >/dev/null 2>&1
+      for _ in {1..80}; do
+        lock_plugin_known && break
+        sleep 0.1
+      done
+    fi
+    [[ -n $LOCK_PLUGIN_WRITTEN ]] && lock_answers "$previous"
+  fi
+
+  clones=$(omarchy plugin list --json | jq -r '.[] | select(.enabled and .clonedFrom == "omarchy.lock") | .id')
+  for id in $clones; do
+    [[ $id == "$LOCK_PLUGIN_ID" ]] || stash_plugin_entry "$id"
+    omarchy plugin disable "$id" >/dev/null
+  done
+  # Where to return to, if Aerial is uninstalled while its lock is active.
+  [[ $target == aerial ]] && mkdir -p "$STATE" && printf '%s\n' "$previous" >"$STATE/lock-before-aerial"
+
+  case $target in
+  omarchy) omarchy plugin enable omarchy.lock >/dev/null ;;
+  explorer)
+    omarchy plugin enable "$EXPLORER_PLUGIN_ID" >/dev/null
+    restore_plugin_entry "$EXPLORER_PLUGIN_ID"
+    ;;
+  aerial) omarchy plugin enable "$LOCK_PLUGIN_ID" >/dev/null ;;
+  esac
+
+  lock_answers "$target" && [[ $(lock_screen_current) == "$target" ]] && return 0
+
+  # A machine that can't lock is the one outcome to avoid, so fall back to stock.
+  if [[ $target == explorer ]]; then
+    stash_plugin_entry "$EXPLORER_PLUGIN_ID"
+    omarchy plugin disable "$EXPLORER_PLUGIN_ID" >/dev/null 2>&1
+  elif [[ $target == aerial ]]; then
+    omarchy plugin disable "$LOCK_PLUGIN_ID" >/dev/null 2>&1
+  fi
+  omarchy plugin enable omarchy.lock >/dev/null 2>&1
+  lock_answers omarchy
+  # A running shell keeps the first version of a plugin it compiled, working or not.
+  local hint=""
+  [[ -n $LOCK_PLUGIN_WRITTEN ]] && hint=". If you just updated Aerial, run omarchy restart shell and try again"
+  lock_screen_fail "that lock screen didn't start, so Omarchy's is active instead$hint"
+}
+
+# Run by the plugin after the shell starts. An Omarchy update could stop Aerial's lock
+# from loading, and with the stock one switched off the screen just wouldn't lock, which
+# nobody would notice until it mattered.
+lock_screen_check() {
+  [[ $(lock_screen_current 2>/dev/null) == aerial ]] || return 0
+  lock_answers aerial && return 0
+  lock_screen_use omarchy >/dev/null || return 1
+  notify-send -u critical "Aerial" "Its lock screen didn't start, so Omarchy's is active instead." 2>/dev/null
+  return 0
+}
+
+# For when a lock has failed and the shell can't be asked. Works on the file directly,
+# then the shell comes back on the stock lock and locks again if it should. It turns off
+# every lock plugin, as any of them could be the broken one, and keeps their settings.
+lock_screen_recover() {
+  local manifest id fixed clones=()
+  for manifest in "$PLUGINS_DIR"/*/manifest.json; do
+    [[ -f $manifest ]] || continue
+    [[ $(jq -r '.omarchy.clonedFrom // empty' "$manifest" 2>/dev/null) == omarchy.lock ]] || continue
+    id=$(jq -r '.id // empty' "$manifest" 2>/dev/null)
+    [[ -n $id ]] || continue
+    clones+=("$id")
+    [[ $id == "$LOCK_PLUGIN_ID" ]] || stash_plugin_entry "$id"
+  done
+  fixed=$(mktemp "$SHELL_CONFIG.XXXXXX") || return 1
+  if jq --args '
+      $ARGS.positional as $clones
+      | .plugins = [(.plugins // [])[] | select(.id as $id | $clones | index($id) | not)]
+      | if .disabledPlugins then .disabledPlugins = [.disabledPlugins[] | select(. != "omarchy.lock")] else . end
+      | if .cloneSourceRestores then .cloneSourceRestores = [.cloneSourceRestores[] | select(. as $id | $clones | index($id) | not)] else . end
+      | if .cloneSourceRestores == [] then del(.cloneSourceRestores) else . end
+    ' "${clones[@]}" <"$SHELL_CONFIG" >"$fixed"; then
+    chmod --reference="$SHELL_CONFIG" "$fixed"
+    mv "$fixed" "$SHELL_CONFIG"
+  else
+    rm -f "$fixed"
+    echo "aerial: couldn't read $SHELL_CONFIG" >&2
+    return 1
+  fi
+  rm -rf "${PLUGINS_DIR:?}/${LOCK_PLUGIN_ID:?}"
+  omarchy restart shell
+}
+
+cmd_lock_screen() {
+  case "${1:-}" in
+  status) lock_screen_status ;;
+  # A reload of the shell's plugins kills whatever it started. A switch stopped halfway
+  # could leave no lock at all, so the work happens in its own session, which outlives this.
+  use) setsid -w "$ROOT/bin/aerial" lock-screen switch "${2:-}" ;;
+  switch)
+    trap '' PIPE HUP TERM
+    lock_screen_use "${2:-}"
+    ;;
+  check) lock_screen_check ;;
+  recover) lock_screen_recover ;;
+  playlist) exec python3 -I "$ROOT/lib/aerial-fetch.py" --playlist --clock-format "$(hour_format)" ;;
+  *) usage >&2; exit 2 ;;
+  esac
+}
+
 cmd_lock() {
   case "${1:-}" in
   status) lock_status ;;
@@ -428,6 +684,7 @@ cmd_lock() {
 case "${1:-}" in
 open) shift; cmd_open "$@" ;;
 lock) shift; cmd_lock "$@" ;;
+lock-screen) shift; cmd_lock_screen "$@" ;;
 hour-format) hour_format; echo ;;
 start) shift; cmd_start "$@" ;;
 play) shift; cmd_play "$@" ;;

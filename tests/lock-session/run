@@ -1,0 +1,865 @@
+#!/usr/bin/env python3
+"""A real lock and unlock in a private compositor: tests/lock-session/run [--only scenario] [picture folder]
+
+Runs lock/ under a real ext-session-lock, with real key presses and a real PAM exchange,
+which nothing offscreen can do. It isn't in bin/test, as it opens a window and takes
+minutes. Everything happens inside a nested Hyprland with its own runtime directory, home
+and PAM config:
+
+- Key presses reach only that compositor. The runtime directory holds no other socket, and
+  the display is an absolute path, so a missing one is an error rather than a fallback.
+- The password is a throwaway. The real PAM stack, with its failed-attempt lockout, is
+  never involved, and the first thing checked is that the throwaway config really ran.
+- Commands that would change the machine, like display brightness, are stubs that log.
+- On the real session it only hides and keeps rendering its own window, so this also works
+  while the real session is locked.
+"""
+
+import atexit
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+OMARCHY = Path(os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy")
+PASSWORD = "aerial-test-password"
+NAVY, TEAL = "navy", "teal"
+AERIAL_ID = "io.github.dmitry-solomadin.aerial"
+LOCK_ID = AERIAL_ID + "-lock"
+EXPLORER_ID = "io.github.sirjul1337.lock-explorer"
+HOST_ENV = dict(os.environ)
+
+results = []
+
+
+def check(name, passed, detail=""):
+    results.append((name, bool(passed)))
+    print(f"{'ok  ' if passed else 'FAIL'} {name}{f'  [{detail}]' if detail else ''}", flush=True)
+    return bool(passed)
+
+
+def note(text):
+    print(f"     {text}", flush=True)
+
+
+def wait_for(condition, timeout, every=0.25):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = condition()
+        if value:
+            return value
+        time.sleep(every)
+    return condition()
+
+
+class Picture:
+    def __init__(self, path):
+        data = Path(path).read_bytes()
+        fields, position = [], 0
+        while len(fields) < 4:
+            end = position
+            while data[end] not in b" \n\t":
+                end += 1
+            fields.append(data[position:end])
+            position = end + 1
+        self.width, self.height = int(fields[1]), int(fields[2])
+        self.pixels = data[position:]
+
+    def at(self, x, y):
+        offset = (y * self.width + x) * 3
+        return self.pixels[offset], self.pixels[offset + 1], self.pixels[offset + 2]
+
+    def sample(self, box, count=120):
+        left, top, right, bottom = box
+        for row in range(count):
+            y = min(self.height - 1, int((top + (bottom - top) * row / count) * self.height))
+            for column in range(count):
+                x = min(self.width - 1, int((left + (right - left) * column / count) * self.width))
+                yield self.at(x, y)
+
+    # The most common color away from the clock and the field.
+    def background(self):
+        rounded = Counter((r // 16, g // 16, b // 16) for r, g, b in self.sample((0.7, 0.2, 0.95, 0.42), 30))
+        r, g, b = rounded.most_common(1)[0][0]
+        return r * 16 + 8, g * 16 + 8, b * 16 + 8
+
+    def clip_color(self):
+        r, g, b = self.background()
+        if b > 90 and g > 90 and r < 60:
+            return TEAL
+        if b > 90 and g < 60 and r < 60:
+            return NAVY
+        if max(r, g, b) <= 8:
+            return "black"
+        return f"other {r},{g},{b}"
+
+    def differing(self, box):
+        base = self.background()
+        pixels = list(self.sample(box))
+        return sum(1 for pixel in pixels if sum(abs(a - b) for a, b in zip(pixel, base)) > 45) / len(pixels)
+
+    # Its fill can match the background with no clip behind it, but never its border.
+    def field_visible(self):
+        return self.differing((0.38, 0.44, 0.62, 0.56)) > 0.01
+
+    def bright_text(self):
+        pixels = list(self.sample((0.0, 0.7, 0.6, 1.0), 240))
+        return sum(1 for r, g, b in pixels if min(r, g, b) > 190) / len(pixels)
+
+    def difference(self, other):
+        box = (0.1, 0.1, 0.9, 0.6)
+        pairs = zip(self.sample(box, 60), other.sample(box, 60))
+        return sum(sum(abs(a - b) for a, b in zip(p, q)) for p, q in pairs) / (60 * 60 * 3)
+
+
+class Session:
+    def __init__(self, pictures):
+        self.pictures = Path(pictures) if pictures else None
+        self.display_off_ms = ""
+        self.work = Path(tempfile.mkdtemp(prefix="aerial-", dir="/tmp"))
+        self.runtime = self.work / "r"
+        self.home = self.work / "h"
+        self.stubs = self.work / "stubs"
+        self.tree = self.work / "tree"
+        self.videos = self.home / ".local/share/aerial/videos"
+        self.conf = self.home / ".config/aerial/aerial.conf"
+        self.log = self.work / "stubs.log"
+        self.pam_marker = self.work / "pam-ran"
+        self.compositor = None
+        self.shell = None
+        self.display = None
+        self.signature = None
+        self.shots = 0
+        self.prepare()
+
+    def prepare(self):
+        self.runtime.mkdir(mode=0o700)
+        self.videos.mkdir(parents=True)
+        self.conf.parent.mkdir(parents=True)
+        (self.home / ".local/bin").mkdir(parents=True)
+        (self.home / ".local/bin/aerial").symlink_to(ROOT / "bin/aerial")
+        self.stubs.mkdir()
+        self.log.write_text("")
+
+        for name in ("systemctl", "dbus-update-activation-environment", "loginctl", "brightnessctl", "notify-send",
+                     "omarchy-system-wake", "omarchy-brightness-keyboard", "omarchy-brightness-display"):
+            self.stub(name, f'echo "$(date +%s.%N) {name} $*" >>"{self.log}"\nexit 0\n')
+        self.stub("omarchy-shell", "exit 1\n")
+        self.stub("omarchy-hyprland-session-lock-stranded", "exit 1\n")
+
+        pam = self.work / "pam"
+        pam.mkdir()
+        check_script = self.work / "check-password"
+        check_script.write_text(f'#!/bin/bash\ntouch "{self.pam_marker}"\nIFS= read -r -d "" got\n[[ $got == "{PASSWORD}" ]]\n')
+        check_script.chmod(0o755)
+        (pam / "omarchy-lock-password").write_text(
+            f"auth required pam_exec.so quiet expose_authtok {check_script}\naccount required pam_permit.so\n")
+
+        self.tree.mkdir()
+        (self.tree / "Commons").symlink_to(OMARCHY / "shell/Commons")
+        (self.tree / "Ui").symlink_to(OMARCHY / "shell/Ui")
+        shutil.copy(ROOT / "tests/lock-session/shell.qml", self.tree / "shell.qml")
+        shutil.copytree(ROOT / "lock", self.tree / "Plugin")
+        service = self.tree / "Plugin/Service.qml"
+        text = service.read_text()
+        wanted = '    config: "omarchy-lock-password"\n'
+        assert text.count(wanted) == 1
+        text = text.replace(wanted, wanted + '    configDirectory: Quickshell.env("AERIAL_TEST_PAM_DIR")\n')
+        # The real 30 minutes is too long to wait out, so one scenario shortens it here.
+        assert text.count("30 * 60000") == 1
+        service.write_text(text.replace("30 * 60000", '(Number(Quickshell.env("AERIAL_TEST_DISPLAY_OFF_MS")) || 30 * 60000)'))
+
+        for name, color in (("sea-1.mov", NAVY), ("city-2.mov", TEAL)):
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"color={color}:s=640x360:d=6:r=15",
+                            "-c:v", "mpeg4", "-q:v", "2", "-y", str(self.work / name)], check=True, timeout=60)
+        (self.home / ".local/share/aerial/catalog.json").write_text(json.dumps({"clips": {
+            "sea-1.mov": {"category": "Space", "pois": {"0": "A caption for the navy clip"}},
+            "city-2.mov": {"category": "Cities", "pois": {"0": "A caption for the teal clip"}},
+        }}))
+        (self.work / "hypr.lua").write_text(
+            "hl.config({ animations = { enabled = false }, misc = { disable_hyprland_logo = true, disable_splash_rendering = true,"
+            " disable_watchdog_warning = true }, ecosystem = { no_update_news = true, no_donation_nag = true } })\n")
+        self.use_clips()
+
+    def stub(self, name, body):
+        path = self.stubs / name
+        path.write_text("#!/bin/bash\n" + body)
+        path.chmod(0o755)
+
+    def base_env(self):
+        return {"HOME": str(self.home), "USER": os.environ["USER"], "LOGNAME": os.environ["USER"],
+                "PATH": f"{self.stubs}:/usr/bin", "XDG_RUNTIME_DIR": str(self.runtime),
+                "XDG_CONFIG_HOME": str(self.home / ".config"), "XDG_DATA_HOME": str(self.home / ".local/share"),
+                "XDG_STATE_HOME": str(self.home / ".local/state"), "XDG_CACHE_HOME": str(self.home / ".cache"),
+                "XDG_SESSION_TYPE": "wayland", "DBUS_SESSION_BUS_ADDRESS": "disabled:", "DBUS_SYSTEM_BUS_ADDRESS": "disabled:",
+                "LANG": "en_US.UTF-8",
+                "OMARCHY_PATH": str(OMARCHY), "AERIAL_TEST_PAM_DIR": str(self.work / "pam"),
+                "HYPRLAND_NO_SD_VARS": "1", "HYPRLAND_NO_SD_NOTIFY": "1", "HYPRLAND_NO_RT": "1"}
+
+    def env(self):
+        return {**self.base_env(), "WAYLAND_DISPLAY": self.display, "HYPRLAND_INSTANCE_SIGNATURE": self.signature,
+                "QT_QPA_PLATFORM": "wayland", "AERIAL_TEST_DISPLAY_OFF_MS": self.display_off_ms}
+
+    # For Omarchy's whole shell. It shares nothing with the real one but the process
+    # table, so anything that could reach real processes or services is a stub too.
+    def full_env(self):
+        return {**self.env(), "PATH": f"{self.stubs}:{self.stubs}-full:{OMARCHY}/bin:/usr/bin"}
+
+    def prepare_full_shell(self):
+        (self.stubs / "omarchy-shell").unlink()
+        full = Path(f"{self.stubs}-full")
+        full.mkdir()
+        for name in ("pkill", "killall", "uwsm", "uwsm-app", "systemd-run", "sudo", "pkexec", "hyprsunset", "swaybg", "mako"):
+            path = full / name
+            path.write_text(f'#!/bin/bash\necho "$(date +%s.%N) {name} $*" >>"{self.log}"\nexit 0\n')
+            path.chmod(0o755)
+        self.stub("omarchy", f'''if [[ $1 == restart ]]; then echo "$(date +%s.%N) omarchy $*" >>"{self.log}"; exit 0; fi
+exec "{OMARCHY}/bin/omarchy" "$@"
+''')
+
+    def start_full_shell(self):
+        self.stop_shell()
+        self.shell = subprocess.Popen(["quickshell", "-n", "-p", str(OMARCHY / "shell")], env=self.full_env(),
+                                      stdout=open(self.work / "shell.log", "a"), stderr=subprocess.STDOUT)
+        if not wait_for(lambda: self.lock_status().get("passwordPam"), 30, 0.5):
+            raise RuntimeError("the shell's lock never answered:\n" + self.shell_log(30))
+
+    def full(self, *arguments, timeout=40):
+        return subprocess.run(arguments, env=self.full_env(), capture_output=True, text=True, timeout=timeout)
+
+    def lock_status(self):
+        try:
+            return json.loads(self.full("omarchy-shell", "lock", "status", timeout=6).stdout)
+        except (ValueError, subprocess.TimeoutExpired):
+            return {}
+
+    def aerial_status(self):
+        try:
+            return json.loads(self.full("omarchy-shell", AERIAL_ID, "status", timeout=6).stdout)
+        except (ValueError, subprocess.TimeoutExpired):
+            return {}
+
+    def lock_plugins(self):
+        plugins = json.loads(self.full("omarchy", "plugin", "list", "--json").stdout)
+        return {plugin["id"]: plugin["enabled"] for plugin in plugins
+                if plugin["id"] == "omarchy.lock" or plugin.get("clonedFrom") == "omarchy.lock"}
+
+    def current_lock(self):
+        run = self.full(str(self.home / ".local/bin/aerial"), "lock-screen", "status")
+        try:
+            return json.loads(run.stdout).get("current", "")
+        except ValueError:
+            return ""
+
+    def shell_config(self):
+        return json.loads((self.home / ".config/omarchy/shell.json").read_text())
+
+    def explorer_entry(self):
+        return next((entry for entry in self.shell_config().get("plugins", []) if entry.get("id") == EXPLORER_ID), None)
+
+    def start_compositor(self):
+        host_runtime = HOST_ENV["XDG_RUNTIME_DIR"]
+        host_display = HOST_ENV["WAYLAND_DISPLAY"]
+        host_socket = host_display if host_display.startswith("/") else f"{host_runtime}/{host_display}"
+        self.compositor = subprocess.Popen(
+            ["Hyprland", "--config", str(self.work / "hypr.lua")],
+            env={**self.base_env(), "WAYLAND_DISPLAY": host_socket},
+            stdout=open(self.work / "hypr.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        sockets = lambda: [path for path in self.runtime.glob("wayland-*") if path.suffix != ".lock"]
+        if not wait_for(sockets, 15):
+            raise RuntimeError("no nested socket")
+        self.display = str(sockets()[0])
+        wait_for(lambda: list((self.runtime / "hypr").glob("*")) if (self.runtime / "hypr").exists() else [], 10)
+        self.signature = next((self.runtime / "hypr").iterdir()).name
+
+        # The real session stops drawing the window if it's locked or the window is
+        # hidden, so it's hidden and told to keep rendering, and stays out of the way.
+        address = wait_for(self.host_window, 10)
+        if not address:
+            raise RuntimeError("the nested window never appeared")
+        for call in (f'hl.dsp.window.set_prop({{ prop = "render_unfocused", value = "1", window = "address:{address}" }})',
+                     f'hl.dsp.window.move({{ workspace = "special:aerialtest", follow = false, window = "address:{address}" }})'):
+            subprocess.run(["hyprctl", "dispatch", call], env=HOST_ENV, capture_output=True, text=True, timeout=5)
+        if not wait_for(lambda: self.grim(self.work / "first.ppm"), 15, 0.5):
+            raise RuntimeError("the nested compositor isn't rendering")
+
+    def host_window(self):
+        windows = json.loads(subprocess.run(["hyprctl", "clients", "-j"], env=HOST_ENV, capture_output=True, text=True, timeout=5).stdout)
+        return next((window["address"] for window in windows if window["pid"] == self.compositor.pid), None)
+
+    def start_shell(self):
+        self.stop_shell()
+        output = open(self.work / "shell.log", "a")
+        self.shell = subprocess.Popen(["quickshell", "-n", "-p", str(self.tree / "shell.qml")], env=self.env(),
+                                      stdout=output, stderr=subprocess.STDOUT)
+        if not wait_for(lambda: self.ipc("isLocked") in ("true", "false"), 20, 0.5):
+            raise RuntimeError("the lock service never answered:\n" + self.shell_log(30))
+        wait_for(lambda: self.status().get("passwordPam"), 5)
+
+    def stop_shell(self):
+        if self.shell:
+            self.shell.terminate()
+            try:
+                self.shell.wait(5)
+            except subprocess.TimeoutExpired:
+                self.shell.kill()
+            self.shell = None
+
+    def shell_log(self, lines=12):
+        path = self.work / "shell.log"
+        return "\n".join(path.read_text(errors="replace").splitlines()[-lines:]) if path.exists() else ""
+
+    def ipc(self, function):
+        try:
+            run = subprocess.run(["quickshell", "ipc", "-p", str(self.tree / "shell.qml"), "call", "lock", function],
+                                 env=self.env(), capture_output=True, text=True, timeout=5)
+        except subprocess.TimeoutExpired:
+            return ""
+        return run.stdout.strip()
+
+    def status(self):
+        try:
+            return json.loads(self.ipc("status"))
+        except ValueError:
+            return {}
+
+    def locked(self):
+        return self.ipc("isLocked") == "true"
+
+    def grim(self, path, output=None):
+        arguments = ["grim", "-t", "ppm"] + (["-o", output] if output else []) + [str(path)]
+        try:
+            return subprocess.run(arguments, env=self.env(), capture_output=True, timeout=8).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    def shot(self, keep=None, output=None):
+        self.shots += 1
+        path = self.work / f"shot{self.shots}.ppm"
+        if not self.grim(path, output):
+            raise RuntimeError("couldn't capture the nested compositor")
+        picture = Picture(path)
+        if keep and self.pictures:
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-vf", "scale=1200:-1", "-y",
+                            str(self.pictures / f"{keep}.png")], check=False, timeout=20)
+        path.unlink()
+        return picture
+
+    def keys(self, text=None, key=None):
+        # Only ever the private compositor. wtype has nowhere else to go from here.
+        assert self.display.startswith(str(self.runtime) + "/") and Path(self.display).is_socket()
+        environment = {"PATH": "/usr/bin", "XDG_RUNTIME_DIR": str(self.runtime), "WAYLAND_DISPLAY": self.display}
+        arguments = ["wtype"] + ([text] if text else []) + (["-k", key] if key else [])
+        return subprocess.run(arguments, env=environment, capture_output=True, timeout=8).returncode == 0
+
+    def configure(self, text=""):
+        self.conf.write_text(text)
+
+    def use_clips(self, *names):
+        for path in self.videos.iterdir():
+            path.unlink()
+        for name in names or ("sea-1.mov", "city-2.mov"):
+            shutil.copy(self.work / name, self.videos / name)
+
+    def lock(self):
+        answer = self.ipc("lock")
+        if answer != "ok" or not wait_for(self.locked, 8):
+            raise RuntimeError(f"lock said {answer!r}\n" + self.shell_log())
+
+    def unlock(self):
+        self.keys(text=PASSWORD)
+        time.sleep(0.2)
+        self.keys(key="Return")
+        return wait_for(lambda: not self.locked(), 8)
+
+    def clip_files_open(self):
+        pid = self.shell.pid
+        open_files = []
+        for descriptor in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                target = os.readlink(descriptor)
+            except OSError:
+                continue
+            if "/videos/" in target or target.endswith(".mov"):
+                open_files.append(target)
+        return open_files
+
+    def logged(self, name):
+        return [line for line in self.log.read_text().splitlines() if line.split(" ", 2)[1:2] == [name]]
+
+    # A stopped shell can leave helpers behind, like its file watchers. Some of those
+    # don't name this folder, but all of them have this home.
+    def stop_stragglers(self):
+        marker = str(self.work).encode()
+        home = b"HOME=" + str(self.home).encode()
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit() or int(entry.name) == os.getpid():
+                continue
+            try:
+                if marker in (entry / "cmdline").read_bytes() or home in (entry / "environ").read_bytes().split(b"\0"):
+                    os.kill(int(entry.name), signal.SIGTERM)
+            except OSError:
+                pass
+
+    def stop(self):
+        self.stop_shell()
+        self.stop_stragglers()
+        if self.compositor:
+            self.compositor.terminate()
+            try:
+                self.compositor.wait(5)
+            except subprocess.TimeoutExpired:
+                self.compositor.kill()
+            self.compositor = None
+        self.stop_stragglers()
+        time.sleep(0.3)
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def field_stays_hidden_then_password_works(session):
+    print("\n-- the password is the throwaway one, from a hidden field", flush=True)
+    session.configure()
+    session.start_shell()
+    session.lock()
+    hidden = wait_for(lambda: not session.shot().field_visible(), 14, 1)
+    check("the field steps aside while clips play and nobody is there", hidden)
+    check("the compositor confirms a secure lock", wait_for(lambda: session.status().get("secure"), 5))
+    check("a clip is really open while locked", session.clip_files_open(), f"{len(session.clip_files_open())} open")
+    picture = wait_for(lambda: (lambda shot: shot if shot.clip_color() in (NAVY, TEAL) else None)(session.shot(keep="locked-idle")), 5, 0.3)
+    check("the clip fills the lock surface", picture)
+    check("the clock and caption are drawn", picture and picture.bright_text() > 0.0005, f"{picture.bright_text():.4f}" if picture else "")
+    check("the password typed into the hidden field unlocks, with no key lost", session.unlock())
+    if not check("the check that ran was the throwaway config", session.pam_marker.exists()):
+        raise SystemExit("stopping before any wrong password could reach real PAM")
+    check("playback ends with the lock", wait_for(lambda: not session.clip_files_open(), 5), str(session.clip_files_open()))
+
+
+def rotation_wrong_password_and_reveal(session):
+    print("\n-- clips rotate, keys reveal the field, a wrong password is refused", flush=True)
+    session.configure()
+    session.lock()
+    seen = Counter()
+    deadline = time.monotonic() + 16
+    while time.monotonic() < deadline:
+        seen[session.shot().clip_color()] += 1
+        time.sleep(0.7)
+    note(f"colors over 16s: {dict(seen)}")
+    check("clips rotate behind the lock", seen[NAVY] and seen[TEAL], str(dict(seen)))
+
+    # The changeover is where a player reports nothing playing for a moment.
+    wait_for(lambda: not session.shot().field_visible(), 12, 1)
+    flashes = no_clock = wallpaper = frames = 0
+    colors = set()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        picture = session.shot()
+        frames += 1
+        colors.add(picture.clip_color())
+        flashes += picture.field_visible()
+        no_clock += picture.bright_text() == 0
+        # Neither clip has any red, and black has none, but anything behind them does.
+        wallpaper += picture.background()[0] > 8
+    check("the field doesn't flash up between clips", not flashes, f"{flashes} of {frames} frames")
+    check("the clock stays through the changeover", not no_clock, f"{no_clock} of {frames} frames")
+    check("the dip is to black, not to the wallpaper", not wallpaper and "black" in colors, f"{wallpaper} of {frames} frames, {len(colors)} colors")
+    session.keys(text="x")
+    check("a key brings the field back", wait_for(lambda: session.shot().field_visible(), 3, 0.3))
+    session.shot(keep="locked-typing")
+    session.keys(text="wrong")
+    session.keys(key="Return")
+    check("a wrong password doesn't unlock", wait_for(lambda: not session.status().get("authenticating"), 5) and session.locked())
+    time.sleep(0.5)
+    check("the failure stays on screen", session.shot(keep="locked-failed").field_visible())
+    still = wait_for(lambda: not session.shot().field_visible(), 20, 1)
+    note(f"after a failure the field hides again by itself: {bool(still)}")
+    check("the right password works after a wrong one", session.unlock())
+
+
+def display_off_time(session):
+    print("\n-- with clips the display doesn't turn off after five seconds, but does later", flush=True)
+    session.configure()
+    session.display_off_ms = "60000"
+    session.start_shell()
+    started = time.time()
+    session.lock()
+    time.sleep(8)
+    check("no blank at the stock five seconds", not session.logged("omarchy-brightness-display"))
+    blanked = wait_for(lambda: session.logged("omarchy-brightness-display"), 62, 1)
+    if check("the display turns off", blanked):
+        after = float(blanked[0].split()[0]) - started
+        check("at the expected time", 55 < after < 70, f"{after:.1f}s")
+    time.sleep(1)
+    before = session.shot().clip_color()
+    time.sleep(8)
+    after_wait = session.shot().clip_color()
+    check("clips stop while the display is off", before == after_wait, f"{before} then {after_wait}")
+    session.keys(key="Shift_L")
+    check("a key wakes the display", wait_for(lambda: session.logged("omarchy-system-wake"), 5))
+    seen = set()
+    wait_for(lambda: seen.add(session.shot().clip_color()) or {NAVY, TEAL} <= seen, 14, 0.7)
+    check("clips carry on after waking", {NAVY, TEAL} <= seen, str(seen))
+    check("the password works after waking", session.unlock())
+    session.display_off_ms = ""
+    session.start_shell()
+
+
+def no_clips_behaves_like_stock(session):
+    print("\n-- with no clips it behaves as Omarchy's does", flush=True)
+    session.log.write_text("")
+    session.configure()
+    for path in session.videos.iterdir():
+        path.unlink()
+    session.lock()
+    check("the field shows", wait_for(lambda: session.shot(keep="no-clips").field_visible(), 4, 0.5))
+    check("the display blanks after the stock five seconds", wait_for(lambda: session.logged("omarchy-brightness-display"), 9, 0.5))
+    session.keys(key="Shift_L")
+    check("the password works", session.unlock())
+    session.use_clips()
+
+
+def broken_clip_keeps_the_field(session):
+    print("\n-- a clip that can't play leaves a normal lock", flush=True)
+    session.log.write_text("")
+    session.configure()
+    for path in session.videos.iterdir():
+        path.unlink()
+    (session.videos / "broken.mov").write_bytes(b"this is not a video" * 200)
+    session.lock()
+    time.sleep(13)
+    check("the field never hides", session.shot(keep="broken-clip").field_visible())
+    check("the password works", session.unlock())
+    session.use_clips()
+
+
+def missing_video_module_keeps_the_lock(session):
+    print("\n-- no video module at all leaves a normal lock", flush=True)
+    player = session.tree / "Plugin/ClipPlayer.qml"
+    original = player.read_text()
+    player.write_text(original.replace("import QtMultimedia", "import QtMultimediaNotInstalled"))
+    session.start_shell()
+    session.lock()
+    time.sleep(13)
+    check("the field never hides", session.shot(keep="no-module").field_visible())
+    check("the password works", session.unlock())
+    player.write_text(original)
+    session.start_shell()
+
+
+def preview_never_locks(session):
+    print("\n-- a preview plays and then lets go", flush=True)
+    session.configure()
+    session.ipc("preview")
+    check("a clip is open", wait_for(session.clip_files_open, 5))
+    picture = wait_for(lambda: (lambda p: p if p.clip_color() in (NAVY, TEAL) else None)(session.shot()), 5, 0.5)
+    check("it's shown", picture)
+    check("nothing is locked", not session.locked())
+    check("the field shows, as it can't be typed in", picture and picture.field_visible())
+    session.ipc("hidePreview")
+    check("playback ends with the preview", wait_for(lambda: not session.clip_files_open(), 5), str(session.clip_files_open()))
+
+
+def settings_are_respected(session):
+    print("\n-- settings", flush=True)
+    session.configure("clock=off\ncaptions=no\n")
+    session.lock()
+    picture = wait_for(lambda: (lambda shot: shot if shot.clip_color() in (NAVY, TEAL) else None)(session.shot(keep="no-clock")), 8, 0.3)
+    check("clock and captions can be off, over a playing clip", picture and picture.bright_text() < 0.0002, f"{picture.bright_text():.4f}" if picture else "no clip")
+    check("the password works", session.unlock())
+
+    session.configure("mode=one\nclip=city-2.mov\n")
+    session.lock()
+    seen = Counter()
+    deadline = time.monotonic() + 14
+    while time.monotonic() < deadline:
+        seen[session.shot().clip_color()] += 1
+        time.sleep(0.7)
+    check("looping one clip plays only that one", seen[TEAL] and not seen[NAVY], str(dict(seen)))
+    check("the password works", session.unlock())
+
+
+def two_screens(session):
+    print("\n-- two screens", flush=True)
+    session.configure()
+    run = subprocess.run(["hyprctl", "output", "create", "headless", "AERIALTEST"], env=session.env(), capture_output=True, text=True, timeout=5)
+    outputs = lambda: [monitor["name"] for monitor in json.loads(subprocess.run(["hyprctl", "monitors", "-j"], env=session.env(), capture_output=True, text=True, timeout=5).stdout)]
+    if not wait_for(lambda: len(outputs()) >= 2, 5):
+        note(f"couldn't add a second output, skipping: {run.stdout.strip()[:120]}")
+        return
+    time.sleep(1)
+    session.lock()
+    time.sleep(3)
+    names = outputs()
+    both = lambda: (lambda colors: colors if all(color in (NAVY, TEAL) for color in colors.values()) else None)(
+        {name: session.shot(keep=f"screen-{name}", output=name).clip_color() for name in names})
+    colors = wait_for(both, 6, 0.3)
+    check("both screens play", colors, str(colors))
+    if not check("they show different clips", colors and len(set(colors.values())) == 2, str(colors)):
+        note(f"screens the lock sees: {session.status().get('realScreens')}\n{session.shell_log(14)}")
+    check("one password unlocks both", session.unlock())
+    subprocess.run(["hyprctl", "output", "remove", "AERIALTEST"], env=session.env(), capture_output=True, timeout=5)
+    wait_for(lambda: len(outputs()) == 1, 5)
+    session.start_shell()
+
+
+def real_clip(session):
+    real = sorted(Path(HOST_ENV.get("XDG_DATA_HOME") or Path(HOST_ENV["HOME"]) / ".local/share").joinpath("aerial/videos").glob("*.mov"),
+                  key=lambda path: path.stat().st_size)
+    if not real:
+        note("no downloaded clips, skipping the 4K check")
+        return
+    print(f"\n-- a real 4K clip: {real[0].name}", flush=True)
+    for path in session.videos.iterdir():
+        path.unlink()
+    (session.videos / real[0].name).symlink_to(real[0])
+    session.configure()
+    session.lock()
+    time.sleep(6)
+    first = session.shot(keep="real-clip")
+    ticks = lambda: sum(int(field) for field in Path(f"/proc/{session.shell.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13])
+    begin, began = ticks(), time.monotonic()
+    time.sleep(6)
+    cpu = (ticks() - begin) / os.sysconf("SC_CLK_TCK") / (time.monotonic() - began) * 100
+    second = session.shot()
+    check("the picture moves", first.difference(second) > 0.2, f"mean difference {first.difference(second):.2f}")
+    note(f"the whole lock process used {cpu:.0f}% of one core")
+    check("the password works", session.unlock())
+    check("playback ends with the lock", wait_for(lambda: not session.clip_files_open(), 5), str(session.clip_files_open()))
+    session.use_clips()
+
+
+def the_chooser_in_a_real_shell(session):
+    print("\n-- the chooser, with Omarchy's own shell and plugin registry", flush=True)
+    session.stop_shell()
+    session.prepare_full_shell()
+    session.use_clips()
+    session.configure()
+    plugins = session.home / ".config/omarchy/plugins"
+    plugins.mkdir(parents=True, exist_ok=True)
+    (plugins / AERIAL_ID).symlink_to(ROOT)
+    real_explorer = Path(HOST_ENV["HOME"]) / ".config/omarchy/plugins" / EXPLORER_ID
+    if not real_explorer.is_dir():
+        note("Lock Screen Explorer isn't installed here, skipping")
+        return
+    shutil.copytree(real_explorer, plugins / EXPLORER_ID, symlinks=True)
+    settings = {"id": EXPLORER_ID, "design": "aerial-test", "keepDisplayOn": True, "clock12": True, "openAs": "full"}
+    version = json.loads((Path(HOST_ENV["HOME"]) / ".config/omarchy/shell.json").read_text()).get("version", 1)
+    (session.home / ".config/omarchy/shell.json").write_text(json.dumps({
+        "version": version, "plugins": [{"id": AERIAL_ID}, settings], "disabledPlugins": ["omarchy.lock"],
+        "cloneSourceRestores": [EXPLORER_ID]}))
+
+    cli = str(session.home / ".local/bin/aerial")
+    check("installing succeeds", session.full(cli, "install").returncode == 0)
+    check("installing puts a real copy of the lock in place", (plugins / LOCK_ID / "manifest.json").is_file() and not (plugins / LOCK_ID).is_symlink())
+    session.start_full_shell()
+    listed = wait_for(lambda: LOCK_ID in session.lock_plugins() and session.lock_plugins(), 15)
+    check("the copy stays off until it's chosen", listed and not listed[LOCK_ID] and listed[EXPLORER_ID] and not listed["omarchy.lock"], str(listed))
+    check("the active lock is reported", session.current_lock() == "explorer", session.current_lock())
+    check("Explorer's settings are read", session.explorer_entry() == settings, str(session.explorer_entry()))
+
+    session.full("omarchy-shell", AERIAL_ID, "open")
+    if not check("the window opens", wait_for(lambda: session.aerial_status().get("open"), 10)):
+        note(session.shell_log(30))
+        note(json.dumps(session.shell_config())[:600])
+    time.sleep(1.5)
+
+    def choose(target):
+        session.full("omarchy-shell", AERIAL_ID, "choose", "lockChoice", target)
+        closed = silent = 0
+        started = time.monotonic()
+        done = False
+        while time.monotonic() - started < 20:
+            state = session.aerial_status()
+            silent += not state
+            closed += bool(state) and not state.get("open")
+            answering = session.lock_status()
+            identity = {"aerial": answering.get("aerial") is True, "explorer": answering.get("design") is not None,
+                        "omarchy": bool(answering) and answering.get("aerial") is not True and answering.get("design") is None}[target]
+            if identity and answering.get("passwordPam") and session.current_lock() == target:
+                done = True
+                break
+            time.sleep(0.2)
+        taken = time.monotonic() - started
+        time.sleep(1)
+        state = session.aerial_status()
+        check(f"{target}: it answers as the lock", done, f"{taken:.1f}s")
+        check(f"{target}: the window stays open and Aerial keeps running", state.get("open") and not closed and not silent, f"closed {closed}, silent {silent}")
+        enabled = [name for name, on in session.lock_plugins().items() if on]
+        check(f"{target}: exactly one lock is on", len(enabled) == 1, str(enabled))
+        if target == "explorer":
+            check("explorer: its settings came back", session.explorer_entry() == settings, str(session.explorer_entry()))
+
+    for target in ("aerial", "explorer", "omarchy", "aerial", "omarchy", "explorer", "aerial"):
+        choose(target)
+
+    session.full("omarchy-shell", "lock", "preview")
+    picture = wait_for(lambda: (lambda shot: shot if shot.clip_color() in (NAVY, TEAL) else None)(session.shot()), 8, 0.5)
+    check("through the real plugin, the preview plays clips from the real command", picture)
+    if picture:
+        session.shot(keep="full-shell-preview")
+    session.full("omarchy-shell", "lock", "hidePreview")
+
+    session.start_full_shell()
+    check("the choice survives a shell restart", session.lock_status().get("aerial") is True and session.current_lock() == "aerial")
+    session.full(cli, "lock-screen", "use", "explorer")
+    check("switching back from the command works", session.current_lock() == "explorer" and session.explorer_entry() == settings)
+
+    # A running shell keeps the first version of a plugin it compiled, so each of these
+    # needs one that hasn't seen the lock yet.
+    print("\n-- a lock that won't load, with the real registry", flush=True)
+    session.start_full_shell()
+    broken = session.work / "broken"
+    broken.mkdir()
+    for part in ("bin", "lib", "lock", "qml", "mpv"):
+        shutil.copytree(ROOT / part, broken / part)
+    service = broken / "lock/Service.qml"
+    service.write_text(service.read_text().replace("Item {\n  id: root", "Item {\n  this is not QML\n  id: root", 1))
+    run = session.full(str(broken / "bin/aerial"), "lock-screen", "use", "aerial", timeout=60)
+    check("it reports failure", run.returncode == 1 and "didn't start" in run.stdout, run.stdout.strip()[:140])
+    check("Omarchy's lock takes over", session.current_lock() == "omarchy", session.current_lock())
+    answering = session.lock_status()
+    check("and it's the one answering", answering.get("passwordPam") and answering.get("aerial") is not True and answering.get("design") is None)
+    session.start_full_shell()
+    check("the good copy works after a shell restart", session.full(cli, "lock-screen", "use", "aerial", timeout=60).returncode == 0
+          and session.lock_status().get("aerial") is True)
+    check("Explorer's settings outlive all of that", session.full(cli, "lock-screen", "use", "explorer", timeout=60).returncode == 0
+          and session.explorer_entry() == settings, str(session.explorer_entry()))
+
+    print("\n-- the first switch with no copy in place, which makes the shell reload", flush=True)
+    shutil.rmtree(plugins / LOCK_ID)
+    wait_for(lambda: LOCK_ID not in session.lock_plugins(), 10)
+    time.sleep(1)
+    session.full("omarchy-shell", AERIAL_ID, "open")
+    wait_for(lambda: session.aerial_status().get("open"), 10)
+    time.sleep(1.5)
+    session.full("omarchy-shell", AERIAL_ID, "choose", "lockChoice", "aerial")
+    check("the switch finishes, though the reload kills the window that asked",
+          wait_for(lambda: session.lock_status().get("aerial") is True and session.current_lock() == "aerial", 25, 0.5))
+    wait_for(lambda: session.aerial_status(), 10)
+    check("Aerial itself comes back after the reload", session.aerial_status())
+    enabled = [name for name, on in session.lock_plugins().items() if on]
+    check("exactly one lock is on", len(enabled) == 1, str(enabled))
+
+    print("\n-- an Omarchy update stops the chosen lock from loading", flush=True)
+    session.stop_shell()
+    service = plugins / LOCK_ID / "Service.qml"
+    service.write_text(service.read_text().replace("Item {\n  id: root", "Item {\n  this is not QML\n  id: root", 1))
+    session.log.write_text("")
+    session.shell = subprocess.Popen(["quickshell", "-n", "-p", str(OMARCHY / "shell")], env=session.full_env(),
+                                     stdout=open(session.work / "shell.log", "a"), stderr=subprocess.STDOUT)
+    recovered = wait_for(lambda: session.current_lock() == "omarchy" and session.lock_status().get("passwordPam"), 50, 1)
+    check("the plugin notices and puts Omarchy's lock back", recovered, session.current_lock())
+    check("and says so", session.logged("notify-send"))
+    session.start_full_shell()
+    check("the good copy works after a shell restart", session.full(cli, "lock-screen", "use", "aerial", timeout=60).returncode == 0
+          and session.lock_status().get("aerial") is True)
+
+    print("\n-- recovery, with the shell not running", flush=True)
+    for active in ("aerial", "explorer"):
+        session.full(cli, "lock-screen", "use", active, timeout=60)
+        session.stop_shell()
+        run = session.full(cli, "lock-screen", "recover")
+        check(f"from {active}: recovery runs with no shell", run.returncode == 0 and session.logged("omarchy"), run.stderr.strip()[:140])
+        session.start_full_shell()
+        locks = wait_for(session.lock_plugins, 10)
+        check(f"from {active}: only Omarchy's lock is on", locks and locks.get("omarchy.lock") and not any(on for name, on in locks.items() if name != "omarchy.lock"), str(locks))
+        answering = session.lock_status()
+        check(f"from {active}: and it's the one answering", answering.get("passwordPam") and answering.get("aerial") is not True and answering.get("design") is None)
+        session.log.write_text("")
+    check("Explorer's settings outlive recovery", session.full(cli, "lock-screen", "use", "explorer", timeout=60).returncode == 0
+          and session.explorer_entry() == settings, str(session.explorer_entry()))
+
+
+def soak(session):
+    print("\n-- memory over a few hundred clip changes, on real 4K clips", flush=True)
+    real = sorted(Path(HOST_ENV.get("XDG_DATA_HOME") or Path(HOST_ENV["HOME"]) / ".local/share").joinpath("aerial/videos").glob("*.mov"),
+                  key=lambda path: path.stat().st_size)[:2]
+    if len(real) < 2:
+        note("needs two downloaded clips, skipping")
+        return
+    for path in session.videos.iterdir():
+        path.unlink()
+    for index, source in enumerate(real):
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "20", "-t", "3", "-i", str(source), "-c", "copy", "-an", "-y",
+                        str(session.videos / f"short-{index}.mov")], check=True, timeout=120)
+    session.configure()
+    session.lock()
+
+    def sample():
+        status = Path(f"/proc/{session.shell.pid}/status").read_text()
+        field = lambda name: int(next(line for line in status.splitlines() if line.startswith(name + ":")).split()[1])
+        return field("VmRSS") // 1024, field("Threads"), len(list(Path(f"/proc/{session.shell.pid}/fd").iterdir()))
+
+    samples = []
+    minutes = 9
+    for minute in range(minutes + 1):
+        samples.append(sample())
+        note(f"minute {minute}: {samples[-1][0]} MB, {samples[-1][1]} threads, {samples[-1][2]} open files")
+        if minute < minutes:
+            time.sleep(60)
+    settled, final = samples[2], samples[-1]
+    note(f"about {minutes * 60 // 3} clip changes")
+    check("memory levels off", final[0] - settled[0] < 150, f"{final[0] - settled[0]:+d} MB after minute 2")
+    check("threads and files don't pile up", final[1] - settled[1] <= 8 and final[2] - settled[2] <= 8, f"{final[1] - settled[1]:+d} threads, {final[2] - settled[2]:+d} files")
+    check("it's still playing", session.clip_files_open())
+    check("the password still works", session.unlock())
+    session.use_clips()
+
+
+def main():
+    for tool in ("Hyprland", "quickshell", "wtype", "grim", "ffmpeg"):
+        if not shutil.which(tool):
+            print(f"needs {tool}")
+            return 2
+    if not HOST_ENV.get("WAYLAND_DISPLAY") or not HOST_ENV.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        print("needs to run from a Hyprland session")
+        return 2
+
+    arguments = sys.argv[1:]
+    only = None
+    if arguments[:1] == ["--only"]:
+        only = arguments[1]
+        arguments = arguments[2:]
+    pictures = arguments[0] if arguments else None
+    if pictures:
+        Path(pictures).mkdir(parents=True, exist_ok=True)
+    session = Session(pictures)
+    atexit.register(session.stop)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
+    host_env = lambda: subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True).stdout
+    before = host_env()
+    failed = None
+    try:
+        session.start_compositor()
+        scenarios = (field_stays_hidden_then_password_works, rotation_wrong_password_and_reveal, display_off_time,
+                     no_clips_behaves_like_stock, broken_clip_keeps_the_field,
+                     missing_video_module_keeps_the_lock, preview_never_locks, settings_are_respected, two_screens,
+                     real_clip, the_chooser_in_a_real_shell)
+        if only:
+            session.start_shell()
+        for scenario in scenarios:
+            if not only or scenario.__name__ == only:
+                scenario(session)
+        if only == "soak":
+            soak(session)
+    except (RuntimeError, AssertionError, subprocess.SubprocessError, OSError) as error:
+        failed = error
+        check("the run finished", False, str(error)[:900])
+        print(session.shell_log(25))
+
+    session.stop()
+    check("the real session's environment is untouched", host_env() == before)
+    failures = [name for name, passed in results if not passed]
+    print(f"\n{len(results) - len(failures)} passed, {len(failures)} failed")
+    return 1 if failures or failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

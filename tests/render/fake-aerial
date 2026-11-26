@@ -2,6 +2,12 @@
 # Stands in for bin/aerial during a render. The library and delete commands are the
 # real ones, inside the sandbox. Nothing here reaches the network or starts mpv.
 case "$*" in
+  "lock-screen status")
+    current=explorer
+    [[ -f $XDG_DATA_HOME/aerial/lock-screen ]] && current=$(cat "$XDG_DATA_HOME/aerial/lock-screen")
+    echo '{"current": "'"$current"'", "explorerInstalled": true, "multimedia": true}'
+    ;;
+  "lock-screen use "*) echo "$3" >"$XDG_DATA_HOME/aerial/lock-screen" ;;
   "lock status")
     on=false
     [[ -f $XDG_DATA_HOME/aerial/lock-on ]] && on=true

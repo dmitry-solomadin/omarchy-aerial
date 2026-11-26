@@ -34,6 +34,8 @@ VIDEOS = DATA / "videos"
 CATALOG = DATA / "catalog.json"
 THUMBNAILS = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "aerial/thumbnails"
 
+VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mkv", ".webm"}
+MAX_PLAYLIST = 500
 CATALOG_NAME = re.compile(r"[a-z0-9][a-z0-9-]*\.mov")
 
 json_output = False
@@ -314,6 +316,60 @@ def delete_clip(name):
     return 0
 
 
+def read_config():
+    """aerial.conf, read the way the player and the window read it."""
+    path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "aerial/aerial.conf"
+    values = {}
+    try:
+        for line in path.read_text().splitlines():
+            match = re.fullmatch(r"\s*([A-Za-z0-9_]+)\s*=\s*(.*?)\s*", line)
+            if match:
+                values[match[1]] = match[2]
+    except OSError:
+        pass
+    return values
+
+
+def report_playlist(clock_format):
+    """What the lock screen should play, following the same settings as the screensaver."""
+    config = read_config()
+    catalog = read_catalog_if_present()
+    names = sorted(entry.name for entry in os.scandir(VIDEOS) if entry.is_file()
+                   and Path(entry.name).suffix.lower() in VIDEO_EXTENSIONS) if VIDEOS.exists() else []
+
+    kept = config.get("clip", "")
+    if config.get("mode") == "one" and kept in names:
+        names = [kept]
+    else:
+        wanted = {name.strip().lower() for name in config.get("categories", "").split(",") if name.strip()}
+        # Videos the catalogue does not know are the user's own, so always keep them.
+        filtered = [name for name in names
+                    if not wanted or name not in catalog or catalog[name].get("category", "").lower() in wanted]
+        names = filtered or names
+        random.shuffle(names)
+
+    clips = []
+    for name in names[:MAX_PLAYLIST]:
+        pois = catalog.get(name, {}).get("pois", {})
+        points = sorted(({"time": int(time), "text": str(text)[:200]} for time, text in pois.items() if str(time).isdigit()),
+                        key=lambda point: point["time"])
+        clips.append({"path": str(VIDEOS / name), "pois": points})
+
+    print(json.dumps({
+        "clips": clips,
+        "clock": "off" if config.get("clock") == "off" else clock_format,
+        "captions": config.get("captions", "yes") in ("yes", "true"),
+    }), flush=True)
+    return 0
+
+
+def read_catalog_if_present():
+    try:
+        return json.loads(CATALOG.read_text()).get("clips", {})
+    except (OSError, ValueError):
+        return {}
+
+
 def parse_size(text):
     match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([MG]?)B?", text.strip(), re.IGNORECASE)
     if not match:
@@ -338,6 +394,8 @@ def main():
     parser.add_argument("--thumbnails", action="store_true", help="only fetch thumbnails, limited by --clip if given")
     parser.add_argument("--library", action="store_true", help="report what is on disk as JSON")
     parser.add_argument("--delete", metavar="FILE", help="delete one clip from this machine")
+    parser.add_argument("--playlist", action="store_true", help="report what the lock screen should play as JSON")
+    parser.add_argument("--clock-format", choices=["12h", "24h"], default="24h", help="with --playlist, the system's clock format")
     parser.add_argument("--jobs", type=int, default=3, help="parallel downloads (default 3)")
     parser.add_argument("--dry-run", action="store_true", help="show what would be downloaded")
     parser.add_argument("--json", action="store_true", help="report progress as JSON lines")
@@ -346,6 +404,9 @@ def main():
 
     if args.library:
         return report_library()
+
+    if args.playlist:
+        return report_playlist(args.clock_format)
 
     if args.delete:
         return delete_clip(args.delete)

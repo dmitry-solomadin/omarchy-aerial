@@ -45,6 +45,10 @@ QtObject {
     // The lock screen, as bin/aerial reports it.
     property bool lockAvailable: false
     property bool lockVideoOn: false
+    property string lockScreen: ""
+    property bool explorerInstalled: false
+    property bool lockPlayerAvailable: false
+    property bool lockSwitching: false
 
     // The window.
     property bool windowOpen: false
@@ -183,6 +187,27 @@ QtObject {
     function refreshLock() {
         if (lockProcess.running) lockPending = true
         else lockProcess.running = true
+        if (!lockScreenProcess.running) lockScreenProcess.running = true
+    }
+    property Process lockScreenProcess: Process {
+        command: [root.cli, "lock-screen", "status"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const status = Library.parseLockScreen(text)
+                root.lockScreen = status.current
+                root.explorerInstalled = status.explorerInstalled
+                root.lockPlayerAvailable = status.multimedia
+            }
+        }
+    }
+    function setLockScreen(target) {
+        if (lockSwitching || target === lockScreen) return
+        lockSwitching = true
+        runCommand([cli, "lock-screen", "use", target], null, (ok, failure) => {
+            lockSwitching = false
+            if (!ok) showError(strings.t("error.lockSwitch").arg(failure || strings.t("error.lockSwitchUnknown")))
+            refreshLock()
+        })
     }
     function setLockVideo(on) {
         lockVideoOn = on

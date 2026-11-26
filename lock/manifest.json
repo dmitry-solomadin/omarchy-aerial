@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.dmitry-solomadin.aerial-lock",
+  "name": "Aerial Lock Screen",
+  "version": "0.1.0",
+  "author": "dmitry-solomadin",
+  "license": "MIT",
+  "description": "Omarchy's lock screen with Aerial clips playing behind it. Installed by Aerial when you choose it there.",
+  "omarchy": {"clonedFrom": "omarchy.lock"},
+  "kinds": ["service"],
+  "keepLoaded": true,
+  "entryPoints": {"service": "Service.qml"}
+}

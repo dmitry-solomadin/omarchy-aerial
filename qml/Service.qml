@@ -30,6 +30,13 @@ Item {
             if (code !== 0) console.warn("Aerial could not install its launcher entry (exit " + code + ").")
         }
     }
+    // Makes sure the screen can still lock, if Aerial's lock screen is the active one.
+    // Detached, as it may reload plugins, this one included.
+    Timer {
+        interval: 15000
+        running: true
+        onTriggered: Quickshell.execDetached([decodeURIComponent(Qt.resolvedUrl("../bin/aerial").toString().replace("file://", "")), "lock-screen", "check"])
+    }
     function open() {
         if (window.visible) {
             for (const toplevel of ToplevelManager.toplevels.values)

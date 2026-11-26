@@ -33,15 +33,32 @@ since it's a quick stop rather than somewhere to stay. Downloads carry on after 
 ## On the lock screen
 
 Only a lock screen may draw while the session is locked, so the screensaver can't play
-over one. If [Lock Screen Explorer](https://github.com/SirJul1337/omarchy-lock-explorer)
-is running and your active lock design can show video, such as Motion, the window offers
-**Play clips on the lock screen**. Without those, Aerial works the same and the option
-doesn't appear.
+over one. The window lets you pick which lock screen is active, and switching never
+happens while locked:
 
-It plays one clip on a loop while locked: the clip you set to loop, or the one the screensaver
-last showed. Turning it off puts back any video you had before. A video you choose in Explorer
-is left alone. Display blanking stays Explorer's setting, so a lock that never blanks keeps
-playing, and using the GPU, until you return.
+| | |
+|---|---|
+| **Omarchy** | The stock lock screen, which can't play video |
+| **Explorer** | [Lock Screen Explorer](https://github.com/SirJul1337/omarchy-lock-explorer), offered if you have it. A switch appears if your design can show video, and plays one clip on a loop. Your settings are kept when you switch away and back |
+| **Aerial** | Omarchy's lock screen with clips playing behind it, rotating as your settings say. The password field appears when you touch a key or the mouse. Needs `qt6-multimedia` |
+
+Aerial's lock screen is Omarchy's own code, with additions only: `tests/test_lock_clone.py`
+fails if an authentication line differs from the original. If a clip can't play, it shows
+your wallpaper and the password field as usual. The display turns off after 30 minutes
+rather than Omarchy's 5 seconds. Until then it keeps playing, and using the GPU.
+
+It's a copy of Omarchy's, so it doesn't get Omarchy's fixes to the lock screen until this
+project takes them. If an Omarchy update stops it loading, Aerial switches back to Omarchy's
+lock and tells you. Uninstalling returns you to the lock you had before.
+
+### If a lock screen goes wrong
+
+Switch to another terminal with `Ctrl+Alt+F2`, log in, and run this. It puts Omarchy's lock
+screen back and restarts the shell:
+
+```bash
+~/.local/bin/aerial lock-screen recover
+```
 
 ## From the command line
 
@@ -49,7 +66,7 @@ playing, and using the GPU, until you return.
 aerial fetch --budget 20G     # download clips up to a total size, or --all for 50 GB
 aerial start force            # start it now, any key or mouse movement ends it
 aerial status
-aerial lock status            # or on, off
+aerial lock-screen use aerial  # or omarchy, explorer
 ```
 
 The clock's 12 or 24 hours follows Omarchy's language setting, as its own panels do.
@@ -99,10 +116,17 @@ qml/            the shell plugin: Service, window, store, and the rules in Libra
 bin/aerial      the command: starts the screensaver, installs, and runs the fetcher
 lib/            the fetcher, the only code that touches the network
 mpv/            the player's isolated mpv profile and overlay script
+lock/           Aerial's lock screen, with its own manifest, copied into place at install
 tests/          regression tests, and render/ to picture the window
 ```
 
 `bin/test` runs the regression tests. None of them open a window or need the network.
+
+`tests/lock-session/run` takes the lock through a real lock and unlock, with a throwaway
+password, inside a private nested Hyprland that can't reach your session. It also drives
+the chooser through Omarchy's own shell and plugin registry there. It takes about ten
+minutes, and it's safe to run while you're locked or using the machine. Add
+`--only soak` to watch memory over a few hundred clip changes.
 
 After changing QML, run `omarchy restart shell` to see it live. Saving doesn't reliably
 reach a plugin linked into the plugins folder, and the store is a singleton that lasts

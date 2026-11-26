@@ -2,6 +2,10 @@ MIT License
 
 Copyright (c) 2026 Dmitry Solomadin
 
+The lock screen in lock/ is adapted from Omarchy's own, and tests/lock-upstream/ holds
+the unmodified originals, Copyright (c) the Omarchy authors, also under the MIT License.
+Some components in qml/components/ come from Omastocks, by the same author as this project.
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights

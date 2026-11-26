@@ -114,7 +114,14 @@ ShellRoot {
             AerialStore.message = ""
             find("lockVideoToggle").activate()
         }, report: () => {
-            console.log("fits lock section shown=" + find("lockSection").visible + " toggle on=" + find("lockVideoToggle").checked)
+            console.log("fits lock section shown=" + find("lockSection").visible + " choice=" + AerialStore.lockScreen
+                + " explorer toggle on=" + find("lockVideoToggle").checked + " shown=" + find("lockVideoToggle").parent.visible)
+        }},
+        {name: "6d-lock-aerial", act: () => {
+            find("lockChoice").activated("aerial")
+        }, report: () => {
+            console.log("fits after choosing aerial: choice=" + AerialStore.lockScreen + " switching=" + AerialStore.lockSwitching
+                + " explorer toggle shown=" + find("lockVideoToggle").parent.visible)
         }},
     ]
 

@@ -94,6 +94,12 @@ const tests = {
         assert.strictEqual(lib.usesTwentyFourHour("HH:mm 'Uhr'"), true)
         assert.strictEqual(lib.usesTwentyFourHour("H.mm 'a'"), true)
     },
+    "an unreadable lock screen report offers nothing"() {
+        for (const bad of ["", "nope", "null", "[]"])
+            assert.strictEqual(lib.parseLockScreen(bad).current, "", bad)
+        const status = plain(lib.parseLockScreen('{"current": "aerial", "explorerInstalled": true, "multimedia": true}'))
+        assert.deepStrictEqual(status, {current: "aerial", explorerInstalled: true, multimedia: true})
+    },
     "an unreadable lock report means no toggle"() {
         for (const bad of ["", "not json", "null", "[]", '{"available": "yes"}'])
             assert.deepStrictEqual(plain(lib.parseLockStatus(bad)), {available: false, enabled: false}, bad)

@@ -15,6 +15,9 @@
   "settings.clock": "Clock",
   "settings.captions": "Location captions",
   "settings.lockScreen": "LOCK SCREEN",
+  "lockScreen.omarchy": "Omarchy",
+  "lockScreen.explorer": "Explorer",
+  "lockScreen.aerial": "Aerial",
   "settings.lockVideo": "Play clips on the lock screen",
   "library.clips": { "one": "%1 clip · %2", "other": "%1 clips · %2" },
   "library.free": "%1 free on this disk",
@@ -43,5 +46,7 @@
   "error.download": "Could not download %1: %2",
   "error.delete": "Could not delete %1.",
   "error.lock": "Could not change the lock screen's video.",
+  "error.lockSwitch": "Could not change the lock screen: %1.",
+  "error.lockSwitchUnknown": "it stopped unexpectedly",
   "error.unknown": "the download stopped unexpectedly"
 }
