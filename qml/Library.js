@@ -133,11 +133,13 @@ function parseLibrary(text) {
     return { clips: clips, thumbnails: thumbnails, free: Number(report.free) || 0, catalogAge: typeof age === "number" ? age : null }
 }
 
-// What bin/aerial says about the lock screen. Anything unreadable means no toggle.
-function parseLockStatus(text) {
+// Whether Aerial is the screensaver yet. Anything unreadable counts as set up, so a
+// hiccup never nags anyone to set up again.
+function parseSetup(text) {
     let status
-    try { status = JSON.parse(text) } catch (error) { return {available: false, enabled: false} }
-    return {available: !!status && status.available === true, enabled: !!status && status.enabled === true}
+    try { status = JSON.parse(text) } catch (error) { status = null }
+    if (!status || typeof status !== "object" || typeof status.installed !== "boolean") return {known: false, installed: true}
+    return {known: true, installed: status.installed}
 }
 
 // Which lock screens can be chosen. Omarchy's is always there; another plugin
@@ -145,10 +147,11 @@ function parseLockStatus(text) {
 function parseLockScreen(text) {
     let status
     try { status = JSON.parse(text) } catch (error) { status = null }
-    if (!status || typeof status !== "object") return {current: "", explorerInstalled: false, multimedia: false}
+    if (!status || typeof status !== "object") return {current: "", explorerInstalled: false, multimedia: false, off: false}
     return {
         current: typeof status.current === "string" ? status.current : "",
         explorerInstalled: status.explorerInstalled === true,
-        multimedia: status.multimedia === true
+        multimedia: status.multimedia === true,
+        off: status.off === true
     }
 }

@@ -2,10 +2,14 @@
   "schemaVersion": 1,
   "id": "io.github.dmitry-solomadin.aerial",
   "name": "Aerial",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "dmitry-solomadin",
   "license": "MIT",
-  "description": "An Apple TV style aerial video screensaver. Choose and download clips, keep one or cycle through them.",
-  "kinds": ["service"],
-  "entryPoints": {"service": "qml/Service.qml"}
+  "description": "An Apple TV style aerial video screensaver and lock screen. Choose and download clips, then loop one or cycle through them.",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "qml/Service.qml"
+  }
 }

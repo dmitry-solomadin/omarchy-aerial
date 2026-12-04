@@ -157,33 +157,42 @@ Item {
                 ColumnLayout {
                     objectName: "lockSection"
                     Layout.fillWidth: true
-                    visible: AerialStore.lockScreen !== ""
+                    visible: AerialStore.lockScreen !== "" && AerialStore.lockPlayerAvailable
                     spacing: Style.space(8)
 
                     Divider {}
                     SectionHeading { text: column.s.t("settings.lockScreen") }
+                    // Off goes back to whatever lock was there before Aerial's.
+                    SwitchRow {
+                        text: column.s.t("settings.lockOn")
+                        switchName: "lockOnToggle"
+                        checked: AerialStore.lockOnShown
+                        onToggled: AerialStore.setLockOn(!AerialStore.lockOnShown)
+                    }
+                    // A choice only exists with Explorer installed.
                     SegmentedControl {
                         objectName: "lockChoice"
                         objectNamePrefix: "lockChoice_"
                         Layout.fillWidth: true
+                        visible: AerialStore.lockOnShown && AerialStore.explorerInstalled
                         activeFocusOnTab: false
                         enabled: !AerialStore.lockSwitching
-                        options: {
-                            const options = [{value: "omarchy", label: column.s.t("lockScreen.omarchy")}]
-                            if (AerialStore.explorerInstalled) options.push({value: "explorer", label: column.s.t("lockScreen.explorer")})
-                            if (AerialStore.lockPlayerAvailable) options.push({value: "aerial", label: column.s.t("lockScreen.aerial")})
-                            return options
-                        }
-                        value: AerialStore.lockScreen
+                        options: [
+                            {value: "aerial", label: column.s.t("lockScreen.aerial")},
+                            {value: "explorer", label: column.s.t("lockScreen.explorer")}
+                        ]
+                        value: AerialStore.lockShown
                         onActivated: value => AerialStore.setLockScreen(value)
                     }
-                    // Only with Explorer, and a design that can actually play it.
-                    SwitchRow {
-                        visible: AerialStore.lockScreen === "explorer" && AerialStore.lockAvailable
-                        text: column.s.t("settings.lockVideo")
-                        switchName: "lockVideoToggle"
-                        checked: AerialStore.lockVideoOn
-                        onToggled: AerialStore.setLockVideo(!AerialStore.lockVideoOn)
+                    Label {
+                        objectName: "lockExplanation"
+                        Layout.fillWidth: true
+                        visible: AerialStore.lockOnShown && AerialStore.explorerInstalled
+                        text: column.s.t("lockScreen.explanation")
+                        color: Tone.muted
+                        font.pixelSize: Style.font.bodySmall
+                        wrapMode: Text.Wrap
+                        elide: Text.ElideNone
                     }
                 }
             }

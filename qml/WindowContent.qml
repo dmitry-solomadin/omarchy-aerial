@@ -46,6 +46,28 @@ Item {
             spacing: 0
 
             RowLayout {
+                objectName: "setupBanner"
+                visible: !AerialStore.setUp
+                Layout.fillWidth: true
+                Layout.margins: Style.space(12)
+                Layout.bottomMargin: 0
+                spacing: Style.space(10)
+                Label {
+                    Layout.fillWidth: true
+                    text: AerialStore.strings.t("setup.notice")
+                    wrapMode: Text.Wrap
+                    elide: Text.ElideNone
+                }
+                ActionButton {
+                    objectName: "runSetup"
+                    accented: true
+                    enabled: !AerialStore.settingUp
+                    text: AerialStore.strings.t(AerialStore.settingUp ? "setup.running" : "setup.action")
+                    onClicked: AerialStore.runSetup()
+                }
+            }
+
+            RowLayout {
                 objectName: "messageBanner"
                 visible: AerialStore.message !== ""
                 Layout.fillWidth: true

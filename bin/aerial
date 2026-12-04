@@ -35,6 +35,7 @@ Usage: aerial <command>
                     Play clips through Lock Screen Explorer, where its design supports video
   lock-screen status|use omarchy|explorer|aerial
                     Choose which lock screen is active
+  lock-screen off   Go back to the lock screen Aerial replaced, and stay there
   lock-screen recover
                     Go back to Omarchy's lock screen from a terminal, if Aerial's fails
 USAGE
@@ -241,11 +242,6 @@ PROFILE
 
   install_bindings
 
-  # Writing there reloads plugins, which isn't safe under a live lock.
-  if [[ $(timeout 3 omarchy-shell lock isLocked 2>/dev/null) != true ]]; then
-    install_lock_plugin
-  fi
-
   mkdir -p "$(dirname "$CONFIG")"
   mkdir -p "$HOME/.local/bin"
   # The clock used to be chosen here, and now only turns on and off.
@@ -271,6 +267,17 @@ captions=yes
 font=Adwaita Sans
 SETTINGS
 
+  # Last, as Aerial's lock reads the command and settings above. Writing to the plugins
+  # folder reloads plugins, which isn't safe under a live lock.
+  if [[ $(timeout 3 omarchy-shell lock isLocked 2>/dev/null) != true ]]; then
+    local fresh=""
+    [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]] || fresh=1
+    install_lock_plugin
+    default_lock_screen "$fresh"
+    # Explorer chosen in the window plays a clip.
+    [[ ! -e $STATE/lock-aerial-off && $(lock_screen_current 2>/dev/null) == explorer ]] && lock_on >/dev/null 2>&1
+  fi
+
   cmd_status
 }
 
@@ -283,7 +290,7 @@ cmd_uninstall() {
     [[ $before == explorer ]] || before=omarchy
     lock_screen_use "$before" >/dev/null 2>&1 || lock_screen_use omarchy || return 1
   fi
-  rm -f "$STATE/lock-before-aerial"
+  rm -f "$STATE/lock-before-aerial" "$STATE/lock-aerial-off"
   lock_enabled && lock_off
   rm -rf "${PLUGINS_DIR:?}/${LOCK_PLUGIN_ID:?}"
   remove_profile_lines
@@ -295,8 +302,18 @@ cmd_uninstall() {
   echo "Clips are still in $DATA/videos ($(du -sh "$DATA/videos" 2>/dev/null | cut -f1)). Delete that folder to reclaim the space."
 }
 
+# Omarchy's idle service starts the screensaver through a login shell, so that's
+# where this looks.
+screensaver_installed() {
+  [[ $(bash -lc 'command -v omarchy-launch-screensaver' 2>/dev/null) == "$SHIM_DIR/"* ]]
+}
+
 cmd_status() {
   local resolved
+  if [[ ${1:-} == --json ]]; then
+    screensaver_installed && echo '{"installed": true}' || echo '{"installed": false}'
+    return 0
+  fi
   resolved=$(bash -lc 'command -v omarchy-launch-screensaver' 2>/dev/null)
   if [[ $resolved == "$SHIM_DIR/"* ]]; then
     echo "Installed: yes, Omarchy's idle service starts aerial"
@@ -437,10 +454,13 @@ lock_sync() {
   fi
 }
 
-# ---- Which lock screen is active. The stock one is always available. Explorer is
-# offered if it's installed, and Aerial's own is in lock/. It has its own manifest
-# because the shell only treats a lock screen as an authentication service through
-# clonedFrom, and that would rule out keeping the stock one if it were on Aerial's.
+# ---- Which lock screen is active. Aerial's own, in lock/, is the default, and the
+# window offers Explorer instead if it's installed. The stock one stays available
+# from the command line. It has its own manifest, lock/plugin.json, which becomes the
+# copy's manifest.json. It's named apart here because the marketplace takes one plugin
+# per repository. A separate plugin, since the shell only treats a lock screen as an
+# authentication service through clonedFrom, and that would rule out keeping the stock
+# one if it were on Aerial's.
 #
 # It's copied into the plugins folder at install, and stays there disabled until
 # chosen. A copy, since a lock plugin that vanishes with this folder would leave
@@ -473,13 +493,14 @@ lock_screen_current() {
 }
 
 lock_screen_status() {
-  local current list explorer=false multimedia=false
+  local current list explorer=false multimedia=false off=false
   current=$(lock_screen_current) || current=""
   list=$(omarchy plugin list --json 2>/dev/null) || list="[]"
   jq -e --arg id "$EXPLORER_PLUGIN_ID" 'any(.[]; .id == $id)' <<<"$list" >/dev/null 2>&1 && explorer=true
   [[ -f ${AERIAL_QT_QML_DIR:-/usr/lib/qt6/qml}/QtMultimedia/qmldir ]] && multimedia=true
-  jq -cn --arg current "$current" --argjson explorer "$explorer" --argjson multimedia "$multimedia" \
-    '{current: $current, explorerInstalled: $explorer, multimedia: $multimedia}'
+  [[ -e $STATE/lock-aerial-off ]] && off=true
+  jq -cn --arg current "$current" --argjson explorer "$explorer" --argjson multimedia "$multimedia" --argjson off "$off" \
+    '{current: $current, explorerInstalled: $explorer, multimedia: $multimedia, off: $off}'
 }
 
 # The shell drops a lock plugin's entry from shell.json when it's disabled, and that
@@ -512,11 +533,15 @@ restore_plugin_entry() {
 
 LOCK_PLUGIN_WRITTEN=""
 install_lock_plugin() {
-  local fresh="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.new"
-  diff -rq "$ROOT/lock" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" >/dev/null 2>&1 && return 0
+  local fresh="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.new" staged="$STATE/lock-staged"
+  # Staged outside the plugins folder, as writing there reloads the shell's plugins.
+  mkdir -p "$STATE"
+  rm -rf "${staged:?}"
+  cp -rL "$ROOT/lock" "$staged" && mv "$staged/plugin.json" "$staged/manifest.json" || return 1
+  diff -rq "$staged" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" >/dev/null 2>&1 && { rm -rf "${staged:?}"; return 0; }
   mkdir -p "$PLUGINS_DIR"
   rm -rf "${fresh:?}"
-  cp -rL "$ROOT/lock" "$fresh" || return 1
+  mv "$staged" "$fresh" 2>/dev/null || { cp -r "$staged" "$fresh" && rm -rf "${staged:?}"; } || return 1
   rm -rf "${PLUGINS_DIR:?}/${LOCK_PLUGIN_ID:?}"
   mv "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID"
   LOCK_PLUGIN_WRITTEN=1
@@ -583,6 +608,8 @@ lock_screen_use() {
   done
   # Where to return to, if Aerial is uninstalled while its lock is active.
   [[ $target == aerial ]] && mkdir -p "$STATE" && printf '%s\n' "$previous" >"$STATE/lock-before-aerial"
+  # Choosing either of the window's locks turns Aerial back on.
+  [[ $target == omarchy ]] || rm -f "$STATE/lock-aerial-off"
 
   case $target in
   omarchy) omarchy plugin enable omarchy.lock >/dev/null ;;
@@ -593,7 +620,12 @@ lock_screen_use() {
   aerial) omarchy plugin enable "$LOCK_PLUGIN_ID" >/dev/null ;;
   esac
 
-  lock_answers "$target" && [[ $(lock_screen_current) == "$target" ]] && return 0
+  if lock_answers "$target" && [[ $(lock_screen_current) == "$target" ]]; then
+    # Explorer, as chosen in the window, loops one of the clips. A design that can't
+    # show video just ignores it, and having no clips leaves Explorer's own video.
+    [[ $target == explorer ]] && lock_on >/dev/null 2>&1
+    return 0
+  fi
 
   # A machine that can't lock is the one outcome to avoid, so fall back to stock.
   if [[ $target == explorer ]]; then
@@ -608,6 +640,39 @@ lock_screen_use() {
   local hint=""
   [[ -n $LOCK_PLUGIN_WRITTEN ]] && hint=". If you just updated Aerial, run omarchy restart shell and try again"
   lock_screen_fail "that lock screen didn't start, so Omarchy's is active instead$hint"
+}
+
+# Aerial's lock is the default. The window doesn't offer Omarchy's, so that's replaced
+# whenever this runs, which also brings Aerial's back after falling back to stock.
+# Explorer is a choice in the window, so it's only replaced on a first install.
+default_lock_screen() {
+  local fresh=$1 current
+  # Turned off in the window, so it stays off.
+  [[ -e $STATE/lock-aerial-off ]] && return 0
+  # Only with the shell answering: a switch it can't confirm falls back to stock.
+  [[ $(timeout 3 omarchy-shell lock isLocked 2>/dev/null) == false ]] || return 0
+  current=$(lock_screen_current 2>/dev/null) || return 0
+  [[ $current == omarchy || ($current == explorer && -n $fresh) ]] || return 0
+  if [[ ! -f ${AERIAL_QT_QML_DIR:-/usr/lib/qt6/qml}/QtMultimedia/qmldir ]]; then
+    echo "Lock:      unchanged, as playing clips there needs the qt6-multimedia package"
+    return 0
+  fi
+  lock_screen_use aerial >/dev/null && echo "Lock:      Aerial's"
+}
+
+# The window's off switch: back to the lock Aerial replaced, Explorer or Omarchy's, and
+# remembered so installing again doesn't turn it back on.
+lock_screen_off() {
+  local before
+  before=$(cat "$STATE/lock-before-aerial" 2>/dev/null)
+  [[ $before == explorer ]] || before=omarchy
+  if [[ $(lock_screen_current) == aerial ]]; then
+    lock_screen_use "$before" || { [[ $before == omarchy ]] || lock_screen_use omarchy; } || return 1
+  fi
+  # Explorer gets its own video back.
+  lock_enabled && lock_off
+  mkdir -p "$STATE"
+  : >"$STATE/lock-aerial-off"
 }
 
 # Run by the plugin after the shell starts. An Omarchy update could stop Aerial's lock
@@ -663,6 +728,11 @@ cmd_lock_screen() {
     trap '' PIPE HUP TERM
     lock_screen_use "${2:-}"
     ;;
+  off) setsid -w "$ROOT/bin/aerial" lock-screen switch-off ;;
+  switch-off)
+    trap '' PIPE HUP TERM
+    lock_screen_off
+    ;;
   check) lock_screen_check ;;
   recover) lock_screen_recover ;;
   playlist) exec python3 -I "$ROOT/lib/aerial-fetch.py" --playlist --clock-format "$(hour_format)" ;;
@@ -690,8 +760,20 @@ start) shift; cmd_start "$@" ;;
 play) shift; cmd_play "$@" ;;
 fetch) shift; exec python3 -I "$ROOT/lib/aerial-fetch.py" "$@" ;;
 install) cmd_install ;;
+# The window's Set up button. Installing writes to the plugins folder, which reloads
+# the shell's plugins and kills whatever the window started, so the work happens in
+# its own session. The window closes with that reload, and is opened again at the end.
+setup) setsid -w "$ROOT/bin/aerial" setup-run ;;
+setup-run)
+  trap '' PIPE HUP TERM
+  mkdir -p "$STATE"
+  cmd_install >"$STATE/setup.log" 2>&1
+  code=$?
+  timeout 3 omarchy-shell io.github.dmitry-solomadin.aerial open >/dev/null 2>&1
+  exit "$code"
+  ;;
 uninstall) cmd_uninstall ;;
-status) cmd_status ;;
+status) shift; cmd_status "$@" ;;
 -h | --help | help) usage ;;
 *) usage >&2; exit 2 ;;
 esac

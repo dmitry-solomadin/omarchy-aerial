@@ -9,7 +9,7 @@ FloatingWindow {
     title: "Aerial"
     visible: false
     implicitWidth: Style.space(1180)
-    implicitHeight: Style.space(780)
+    implicitHeight: Style.space(870)
     minimumSize: Qt.size(Style.space(640), Style.space(400))
     color: Commons.Color.background
     // A compositor close must also clear FloatingWindow's requested visibility.

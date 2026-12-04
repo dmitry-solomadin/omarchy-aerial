@@ -655,13 +655,15 @@ def the_chooser_in_a_real_shell(session):
         "cloneSourceRestores": [EXPLORER_ID]}))
 
     cli = str(session.home / ".local/bin/aerial")
-    check("installing succeeds", session.full(cli, "install").returncode == 0)
-    check("installing puts a real copy of the lock in place", (plugins / LOCK_ID / "manifest.json").is_file() and not (plugins / LOCK_ID).is_symlink())
     session.start_full_shell()
-    listed = wait_for(lambda: LOCK_ID in session.lock_plugins() and session.lock_plugins(), 15)
-    check("the copy stays off until it's chosen", listed and not listed[LOCK_ID] and listed[EXPLORER_ID] and not listed["omarchy.lock"], str(listed))
-    check("the active lock is reported", session.current_lock() == "explorer", session.current_lock())
-    check("Explorer's settings are read", session.explorer_entry() == settings, str(session.explorer_entry()))
+    check("Explorer is the lock before installing", session.current_lock() == "explorer", session.current_lock())
+    installed = session.full(cli, "install", timeout=90)
+    check("installing succeeds", installed.returncode == 0, (installed.stdout + installed.stderr).strip()[-300:])
+    check("installing puts a real copy of the lock in place", (plugins / LOCK_ID / "manifest.json").is_file() and not (plugins / LOCK_ID).is_symlink())
+    check("installing makes Aerial's lock the one that answers", session.current_lock() == "aerial" and session.lock_status().get("aerial") is True,
+          session.current_lock())
+    enabled = [name for name, on in session.lock_plugins().items() if on]
+    check("exactly one lock is on after installing", enabled == [LOCK_ID], str(enabled))
 
     session.full("omarchy-shell", AERIAL_ID, "open")
     if not check("the window opens", wait_for(lambda: session.aerial_status().get("open"), 10)):
@@ -670,7 +672,7 @@ def the_chooser_in_a_real_shell(session):
     time.sleep(1.5)
 
     def choose(target):
-        session.full("omarchy-shell", AERIAL_ID, "choose", "lockChoice", target)
+        session.full("omarchy-shell", AERIAL_ID, "choose", "lockChoice", target)  # the switch stays on throughout
         closed = silent = 0
         started = time.monotonic()
         done = False
@@ -695,7 +697,7 @@ def the_chooser_in_a_real_shell(session):
         if target == "explorer":
             check("explorer: its settings came back", session.explorer_entry() == settings, str(session.explorer_entry()))
 
-    for target in ("aerial", "explorer", "omarchy", "aerial", "omarchy", "explorer", "aerial"):
+    for target in ("explorer", "aerial", "explorer", "aerial"):
         choose(target)
 
     session.full("omarchy-shell", "lock", "preview")
@@ -709,6 +711,8 @@ def the_chooser_in_a_real_shell(session):
     check("the choice survives a shell restart", session.lock_status().get("aerial") is True and session.current_lock() == "aerial")
     session.full(cli, "lock-screen", "use", "explorer")
     check("switching back from the command works", session.current_lock() == "explorer" and session.explorer_entry() == settings)
+    session.full(cli, "install", timeout=90)
+    check("installing again keeps Explorer once it's been chosen", session.current_lock() == "explorer", session.current_lock())
 
     # A running shell keeps the first version of a plugin it compiled, so each of these
     # needs one that hasn't seen the lock yet.

@@ -112,16 +112,44 @@ ShellRoot {
         }},
         {name: "6c-lock-on", act: () => {
             AerialStore.message = ""
-            find("lockVideoToggle").activate()
         }, report: () => {
-            console.log("fits lock section shown=" + find("lockSection").visible + " choice=" + AerialStore.lockScreen
-                + " explorer toggle on=" + find("lockVideoToggle").checked + " shown=" + find("lockVideoToggle").parent.visible)
+            console.log("fits lock section shown=" + find("lockSection").visible + " choice=" + AerialStore.lockScreen + " on=" + find("lockOnToggle").checked
+                + " options=" + find("lockChoice").options.map(option => option.value).join(",")
+                + " explained=" + (find("lockExplanation").visible && find("lockExplanation").text.length > 0)
+)
         }},
         {name: "6d-lock-aerial", act: () => {
             find("lockChoice").activated("aerial")
         }, report: () => {
-            console.log("fits after choosing aerial: choice=" + AerialStore.lockScreen + " switching=" + AerialStore.lockSwitching
-                + " explorer toggle shown=" + find("lockVideoToggle").parent.visible)
+            console.log("fits after choosing aerial: choice=" + AerialStore.lockScreen + " switching=" + AerialStore.lockSwitching)
+        }},
+        // act runs as the step starts and first after it settles, so the file is there by the refresh.
+        {name: "6e-no-explorer", act: () => {
+            Quickshell.execDetached(["touch", Quickshell.env("XDG_DATA_HOME") + "/aerial/no-explorer"])
+        }, first: () => {
+            AerialStore.refreshLock()
+        }, report: () => {
+            console.log("fits without explorer: lock section shown=" + find("lockSection").visible + " on=" + find("lockOnToggle").checked
+                + " picker shown=" + find("lockChoice").visible)
+        }},
+        // act runs as the step starts and first after it settles, so the file is there by the refresh.
+        {name: "6g-not-set-up", act: () => {
+            Quickshell.execDetached(["touch", Quickshell.env("XDG_DATA_HOME") + "/aerial/not-set-up"])
+        }, first: () => {
+            AerialStore.refreshSetup()
+        }, report: () => {
+            console.log("fits setup notice shown=" + find("setupBanner").visible + " button=" + find("runSetup").text)
+        }},
+        {name: "6h-set-up", act: () => {
+            find("runSetup").clicked()
+        }, report: () => {
+            console.log("fits after setting up: notice shown=" + find("setupBanner").visible + " settingUp=" + AerialStore.settingUp)
+        }},
+        {name: "6f-lock-off", act: () => {
+            find("lockOnToggle").activate()
+        }, report: () => {
+            console.log("fits turned off: lock=" + AerialStore.lockScreen + " off=" + AerialStore.lockOff + " switch on=" + find("lockOnToggle").checked
+                + " picker shown=" + find("lockChoice").visible)
         }},
     ]
 

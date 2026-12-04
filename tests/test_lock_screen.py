@@ -70,6 +70,13 @@ if [[ $1 == lock ]]; then
         elif on($explorer) then {passwordPam: true, design: "x"}
         else {passwordPam: true} end' "$config"
       ;;
+    video) jq -r --arg id "$EXPLORER_ID" '[.plugins[]? | select(.id == $id)][0].video // "none"' "$config" ;;
+    clearVideo)
+      jq --arg id "$EXPLORER_ID" '(.plugins[]? | select(.id == $id)) |= del(.video)' "$config" >"$config.w" && cat "$config.w" >"$config" && rm -f "$config.w"
+      ;;
+    setVideo)
+      jq --arg id "$EXPLORER_ID" --arg video "$3" '(.plugins[]? | select(.id == $id)) |= (.video = $video)' "$config" >"$config.w" && cat "$config.w" >"$config" && rm -f "$config.w"
+      ;;
   esac
 fi
 exit 0
@@ -130,7 +137,7 @@ class LockScreenTests(unittest.TestCase):
         return next((entry for entry in self.read_config().get("plugins", []) if entry["id"] == EXPLORER_ID), None)
 
     def test_status_reports_what_can_be_chosen(self):
-        self.assertEqual(self.status(), {"current": "explorer", "explorerInstalled": True, "multimedia": True})
+        self.assertEqual(self.status(), {"current": "explorer", "explorerInstalled": True, "multimedia": True, "off": False})
         self.assertFalse(self.status(FAKE_NO_EXPLORER="1")["explorerInstalled"])
         self.assertFalse(self.status(AERIAL_QT_QML_DIR="/nowhere")["multimedia"])
 
@@ -209,6 +216,123 @@ class LockScreenTests(unittest.TestCase):
     def test_installing_while_locked_does_not_touch_the_plugins_folder(self):
         self.aerial("install", FAKE_LOCKED="1")
         self.assertFalse((self.plugins / LOCK_ID).exists())
+
+    # The login shell finds the screensaver shim where ~/.bash_profile says it is,
+    # which is the standard data folder.
+    def standard_data(self):
+        return {"XDG_DATA_HOME": str(self.home / ".local/share")}
+
+    def test_status_says_whether_it_is_the_screensaver(self):
+        standard = self.standard_data()
+        self.assertEqual(json.loads(self.aerial("status", "--json", **standard).stdout), {"installed": False})
+        self.assertEqual(self.aerial("install", **standard).returncode, 0)
+        self.assertEqual(json.loads(self.aerial("status", "--json", **standard).stdout), {"installed": True})
+
+    def test_setup_installs_and_opens_the_window_again(self):
+        standard = self.standard_data()
+        result = self.aerial("setup", **standard)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.aerial("status", "--json", **standard).stdout), {"installed": True})
+        self.assertEqual(self.current(), "aerial")
+        self.assertIn("shell io.github.dmitry-solomadin.aerial open", self.calls())
+        self.assertIn("Installed: yes", (self.home / "state/aerial/setup.log").read_text())
+
+    def test_installing_makes_aerial_the_lock(self):
+        self.write_config({"plugins": [], "disabledPlugins": []})
+        self.assertEqual(self.current(), "omarchy")
+        result = self.aerial("install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.current(), "aerial")
+
+    def test_a_first_install_replaces_explorer_and_uninstalling_brings_it_back(self):
+        self.assertEqual(self.aerial("install").returncode, 0)
+        self.assertEqual(self.current(), "aerial")
+        self.assertEqual(self.aerial("uninstall").returncode, 0)
+        self.assertEqual(self.current(), "explorer")
+        self.assertEqual(self.explorer_entry(), self.settings)
+
+    def test_installing_again_keeps_explorer_once_chosen(self):
+        self.aerial("install")
+        self.assertEqual(self.use("explorer").returncode, 0)
+        self.assertEqual(self.aerial("install").returncode, 0)
+        self.assertEqual(self.current(), "explorer")
+
+    def test_installing_again_brings_aerial_back_after_falling_back_to_stock(self):
+        self.aerial("install")
+        self.aerial("lock-screen", "check", FAKE_BROKEN=LOCK_ID)
+        self.assertEqual(self.current(), "omarchy")
+        self.assertEqual(self.aerial("install").returncode, 0)
+        self.assertEqual(self.current(), "aerial")
+
+    def add_clip(self):
+        videos = self.home / "data/aerial/videos"
+        videos.mkdir(parents=True, exist_ok=True)
+        (videos / "sea.mov").write_text("")
+        return str(videos / "sea.mov")
+
+    def test_choosing_explorer_plays_a_clip_in_it(self):
+        clip = self.add_clip()
+        self.assertEqual(self.use("aerial").returncode, 0)
+        self.assertEqual(self.use("explorer").returncode, 0)
+        self.assertEqual(self.explorer_entry()["video"], clip)
+        self.assertEqual(self.explorer_entry()["design"], "my-motion3")
+
+    def test_turning_it_off_gives_explorer_its_own_video_back(self):
+        self.add_clip()
+        mine = self.home / "mine.mov"
+        mine.write_text("")
+        self.write_config({"plugins": [{**self.settings, "video": str(mine)}], "disabledPlugins": ["omarchy.lock"]})
+        self.use("aerial")
+        self.use("explorer")
+        self.assertNotEqual(self.explorer_entry()["video"], str(mine))
+        self.assertEqual(self.aerial("lock-screen", "off").returncode, 0)
+        self.assertEqual(self.current(), "explorer")
+        self.assertEqual(self.explorer_entry()["video"], str(mine))
+
+    def test_turning_it_off_returns_to_explorer_with_its_settings(self):
+        self.aerial("install")
+        self.assertEqual(self.aerial("lock-screen", "off").returncode, 0)
+        self.assertEqual(self.current(), "explorer")
+        self.assertEqual(self.explorer_entry(), self.settings)
+        self.assertTrue(self.status()["off"])
+
+    def test_turning_it_off_returns_to_stock_when_that_was_there(self):
+        self.write_config({"plugins": [], "disabledPlugins": []})
+        self.aerial("install")
+        self.assertEqual(self.aerial("lock-screen", "off").returncode, 0)
+        self.assertEqual(self.current(), "omarchy")
+
+    def test_installing_again_leaves_it_off(self):
+        self.write_config({"plugins": [], "disabledPlugins": []})
+        self.aerial("install")
+        self.aerial("lock-screen", "off")
+        self.assertEqual(self.aerial("install").returncode, 0)
+        self.assertEqual(self.current(), "omarchy")
+
+    def test_choosing_a_lock_in_the_window_turns_it_back_on(self):
+        self.aerial("install")
+        self.aerial("lock-screen", "off")
+        self.assertEqual(self.use("aerial").returncode, 0)
+        self.assertFalse(self.status()["off"])
+        self.assertEqual(self.current(), "aerial")
+
+    def test_installing_without_the_video_module_leaves_the_lock_alone(self):
+        result = self.aerial("install", AERIAL_QT_QML_DIR="/nowhere")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("qt6-multimedia", result.stdout)
+        self.assertEqual(self.current(), "explorer")
+
+    def test_installing_with_the_shell_down_leaves_the_lock_alone(self):
+        # A switch the shell can't confirm would fall back to stock.
+        result = self.aerial("install", FAKE_DOWN="1")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.current(), "explorer")
+        self.assertEqual(self.explorer_entry(), self.settings)
+
+    def test_installing_leaves_another_lock_plugin_alone(self):
+        self.write_config({"plugins": [{"id": "someone.lock", "other": True}], "disabledPlugins": ["omarchy.lock"]})
+        self.assertEqual(self.aerial("install").returncode, 0)
+        self.assertEqual(self.current(), "someone.lock")
 
     def test_reinstalling_leaves_no_more_backups(self):
         bindings = self.home / ".config/hypr/bindings.lua"

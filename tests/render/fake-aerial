@@ -5,9 +5,20 @@ case "$*" in
   "lock-screen status")
     current=explorer
     [[ -f $XDG_DATA_HOME/aerial/lock-screen ]] && current=$(cat "$XDG_DATA_HOME/aerial/lock-screen")
-    echo '{"current": "'"$current"'", "explorerInstalled": true, "multimedia": true}'
+    explorer=true
+    [[ -f $XDG_DATA_HOME/aerial/no-explorer ]] && explorer=false
+    off=false
+    [[ -f $XDG_DATA_HOME/aerial/lock-off ]] && off=true
+    echo '{"current": "'"$current"'", "explorerInstalled": '"$explorer"', "multimedia": true, "off": '"$off"'}'
     ;;
-  "lock-screen use "*) echo "$3" >"$XDG_DATA_HOME/aerial/lock-screen" ;;
+  "lock-screen use "*) echo "$3" >"$XDG_DATA_HOME/aerial/lock-screen"; rm -f "$XDG_DATA_HOME/aerial/lock-off" ;;
+  "lock-screen off") echo omarchy >"$XDG_DATA_HOME/aerial/lock-screen"; : >"$XDG_DATA_HOME/aerial/lock-off" ;;
+  "status --json")
+    installed=true
+    [[ -f $XDG_DATA_HOME/aerial/not-set-up ]] && installed=false
+    echo '{"installed": '"$installed"'}'
+    ;;
+  setup) rm -f "$XDG_DATA_HOME/aerial/not-set-up" ;;
   "lock status")
     on=false
     [[ -f $XDG_DATA_HOME/aerial/lock-on ]] && on=true

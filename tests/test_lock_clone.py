@@ -73,7 +73,7 @@ class CloneTests(unittest.TestCase):
         self.assertNotRegex(view, r"visible: root\.fieldShown")
 
     def test_the_manifest_takes_over_as_an_authentication_service(self):
-        manifest = json.loads((LOCK / "manifest.json").read_text())
+        manifest = json.loads((LOCK / "plugin.json").read_text())
         self.assertEqual(manifest["omarchy"]["clonedFrom"], "omarchy.lock")
         self.assertIs(manifest["keepLoaded"], True)
         self.assertEqual(manifest["kinds"], ["service"])

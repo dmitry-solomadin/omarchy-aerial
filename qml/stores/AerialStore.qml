@@ -43,12 +43,20 @@ QtObject {
     property bool captions: true
 
     // The lock screen, as bin/aerial reports it.
-    property bool lockAvailable: false
-    property bool lockVideoOn: false
     property string lockScreen: ""
     property bool explorerInstalled: false
     property bool lockPlayerAvailable: false
     property bool lockSwitching: false
+    // Turned off in the window, so the lock from before Aerial's is back.
+    property bool lockOff: false
+    readonly property bool lockOn: !lockOff && (lockScreen === "aerial" || lockScreen === "explorer")
+    // A switch takes about a second, mostly the shell loading lock screens, so the
+    // window shows the choice as soon as it's made: aerial, explorer, or off.
+    property string lockTarget: ""
+    // Kept until the status after the switch arrives, so the old choice never flashes back.
+    readonly property bool lockPending: lockTarget !== ""
+    readonly property string lockShown: lockPending && lockTarget !== "off" ? lockTarget : lockScreen
+    readonly property bool lockOnShown: lockPending ? lockTarget !== "off" : lockOn
 
     // The window.
     property bool windowOpen: false
@@ -168,26 +176,41 @@ QtObject {
         windowOpen = true
         refreshLibrary()
         refreshLock()
+        refreshSetup()
+    }
+
+    // ---- setting up. A plugin install from the marketplace only gives the window;
+    // making Aerial the screensaver changes the user's config, so it waits for a click.
+
+    property bool setUp: true
+    property bool settingUp: false
+    property Process setupProcess: Process {
+        command: [root.cli, "status", "--json"]
+        stdout: StdioCollector {
+            onStreamFinished: root.setUp = Library.parseSetup(text).installed
+        }
+    }
+    function refreshSetup() {
+        if (!setupProcess.running) setupProcess.running = true
+    }
+    function runSetup() {
+        if (settingUp) return
+        settingUp = true
+        runCommand([cli, "setup"], null, ok => {
+            settingUp = false
+            if (!ok) showError(strings.t("error.setup"))
+            refreshSetup()
+            refreshLock()
+        })
     }
 
     // ---- the lock screen
 
-    property bool lockPending: false
-    property Process lockProcess: Process {
-        command: [root.cli, "lock", "status"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                const status = Library.parseLockStatus(text)
-                root.lockAvailable = status.available
-                root.lockVideoOn = status.enabled
-            }
-        }
-        onExited: if (root.lockPending) { root.lockPending = false; root.refreshLock() }
-    }
+    // A status already on its way may predate a switch, so another follows it.
+    property bool lockRefreshAgain: false
     function refreshLock() {
-        if (lockProcess.running) lockPending = true
-        else lockProcess.running = true
-        if (!lockScreenProcess.running) lockScreenProcess.running = true
+        if (lockScreenProcess.running) lockRefreshAgain = true
+        else lockScreenProcess.running = true
     }
     property Process lockScreenProcess: Process {
         command: [root.cli, "lock-screen", "status"]
@@ -197,29 +220,45 @@ QtObject {
                 root.lockScreen = status.current
                 root.explorerInstalled = status.explorerInstalled
                 root.lockPlayerAvailable = status.multimedia
+                root.lockOff = status.off
+                if (!root.lockSwitching && !root.lockRefreshAgain) root.lockTarget = ""
             }
         }
+        onExited: if (root.lockRefreshAgain) { root.lockRefreshAgain = false; Qt.callLater(root.refreshLock) }
+    }
+    function setLockOn(on) {
+        if (lockSwitching || on === lockOn) return
+        if (on) { setLockScreen("aerial"); return }
+        lockTarget = "off"
+        lockSwitching = true
+        runCommand([cli, "lock-screen", "off"], null, (ok, failure) => {
+            lockSwitching = false
+            if (!ok) {
+                lockTarget = ""
+                showError(strings.t("error.lockSwitch").arg(failure || strings.t("error.lockSwitchUnknown")))
+            }
+            refreshLock()
+        })
     }
     function setLockScreen(target) {
-        if (lockSwitching || target === lockScreen) return
+        if (lockSwitching || (target === lockScreen && !lockOff)) return
+        lockTarget = target
         lockSwitching = true
         runCommand([cli, "lock-screen", "use", target], null, (ok, failure) => {
             lockSwitching = false
-            if (!ok) showError(strings.t("error.lockSwitch").arg(failure || strings.t("error.lockSwitchUnknown")))
+            if (!ok) {
+                lockTarget = ""
+                showError(strings.t("error.lockSwitch").arg(failure || strings.t("error.lockSwitchUnknown")))
+            }
             refreshLock()
         })
     }
-    function setLockVideo(on) {
-        lockVideoOn = on
-        runCommand([cli, "lock", on ? "on" : "off"], null, ok => {
-            if (!ok) showError(strings.t("error.lock"))
-            refreshLock()
-        })
-    }
-    // Waits a moment, because bin/aerial reads the settings file this just saved.
+
+    // Explorer's clip follows the settings and the library. Waits a moment, because
+    // bin/aerial reads the settings file this just saved.
     property Timer lockSync: Timer {
         interval: 400
-        onTriggered: if (root.lockVideoOn) root.runCommand([root.cli, "lock", "sync"], null, () => root.refreshLock())
+        onTriggered: if (root.lockOn && root.lockScreen === "explorer") root.runCommand([root.cli, "lock", "sync"], null, null)
     }
 
     // ---- running bin/aerial

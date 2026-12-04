@@ -8,6 +8,18 @@ is a shell plugin, so it follows your theme, fonts and scaling live.
 ## Install
 
 Requires Omarchy's Quickshell-based shell, `mpv`, `python3`, `ffmpeg`, `socat` and `jq`.
+Aerial's lock screen also needs `qt6-multimedia`, and without it your lock screen is left
+as it is.
+
+From the Omarchy plugin marketplace, or with the same command it runs, then the setup
+step that makes Aerial the screensaver:
+
+```bash
+omarchy plugin add https://github.com/dmitry-solomadin/omarchy-aerial
+~/.config/omarchy/plugins/io.github.dmitry-solomadin.aerial/install
+```
+
+Or from a clone kept wherever you like, which links that folder as the plugin:
 
 ```bash
 git clone https://github.com/dmitry-solomadin/omarchy-aerial
@@ -15,9 +27,15 @@ cd omarchy-aerial
 ./install
 ```
 
-That links this folder as a shell plugin, so keep it where it is. It also makes Aerial
-the Omarchy screensaver and adds the shortcuts. Then open the window to download some
-clips. `./uninstall` undoes all of it and keeps downloaded clips.
+`install` makes Aerial the Omarchy screensaver and lock screen, and adds the shortcuts.
+Then open the window to download some clips. Run it again after updating Aerial.
+
+To remove it, run `uninstall` from the same folder. It puts back the screensaver and the
+lock screen you had, removes the shortcuts and the plugin, and keeps downloaded clips:
+
+```bash
+~/.config/omarchy/plugins/io.github.dmitry-solomadin.aerial/uninstall
+```
 
 | Shortcut | |
 |---|---|
@@ -33,14 +51,16 @@ since it's a quick stop rather than somewhere to stay. Downloads carry on after 
 ## On the lock screen
 
 Only a lock screen may draw while the session is locked, so the screensaver can't play
-over one. The window lets you pick which lock screen is active, and switching never
-happens while locked:
+over one. Installing switches to Aerial's own lock screen instead: Omarchy's, with your
+clips carrying on behind it as your settings say. The password field appears when you
+touch a key or the mouse. It needs `qt6-multimedia`, and without it your lock screen is
+left as it is.
 
-| | |
-|---|---|
-| **Omarchy** | The stock lock screen, which can't play video |
-| **Explorer** | [Lock Screen Explorer](https://github.com/SirJul1337/omarchy-lock-explorer), offered if you have it. A switch appears if your design can show video, and plays one clip on a loop. Your settings are kept when you switch away and back |
-| **Aerial** | Omarchy's lock screen with clips playing behind it, rotating as your settings say. The password field appears when you touch a key or the mouse. Needs `qt6-multimedia` |
+If you have [Lock Screen Explorer](https://github.com/SirJul1337/omarchy-lock-explorer),
+the window lets you choose between it and Aerial's. Explorer loops one clip in your design,
+if it can show video, and its settings are kept when you switch away and back. A switch turns clips on the lock screen off altogether, which goes
+back to the lock screen you had before, and installing again leaves it off. Switching
+never happens while locked.
 
 Aerial's lock screen is Omarchy's own code, with additions only: `tests/test_lock_clone.py`
 fails if an authentication line differs from the original. If a clip can't play, it shows
@@ -49,7 +69,8 @@ rather than Omarchy's 5 seconds. Until then it keeps playing, and using the GPU.
 
 It's a copy of Omarchy's, so it doesn't get Omarchy's fixes to the lock screen until this
 project takes them. If an Omarchy update stops it loading, Aerial switches back to Omarchy's
-lock and tells you. Uninstalling returns you to the lock you had before.
+lock and tells you, and running `aerial install` again once Aerial is updated switches it
+back. Uninstalling returns you to the lock you had before.
 
 ### If a lock screen goes wrong
 
@@ -116,7 +137,7 @@ qml/            the shell plugin: Service, window, store, and the rules in Libra
 bin/aerial      the command: starts the screensaver, installs, and runs the fetcher
 lib/            the fetcher, the only code that touches the network
 mpv/            the player's isolated mpv profile and overlay script
-lock/           Aerial's lock screen, with its own manifest, copied into place at install
+lock/           Aerial's lock screen, a plugin of its own whose manifest is plugin.json, copied into place at install
 tests/          regression tests, and render/ to picture the window
 ```
 
