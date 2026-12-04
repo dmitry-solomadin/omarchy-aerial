@@ -27,20 +27,15 @@ cd omarchy-aerial
 ./install
 ```
 
-`install` makes Aerial the Omarchy screensaver and lock screen, and adds the shortcuts.
-Then open the window to download some clips. Run it again after updating Aerial.
+`install` makes Aerial the Omarchy screensaver and lock screen, and adds a `Super+Alt+A`
+shortcut that opens the app, which is also in the launcher as **Aerial**. Then open it to download some clips. Run it again after updating Aerial.
 
 To remove it, run `uninstall` from the same folder. It puts back the screensaver and the
-lock screen you had, removes the shortcuts and the plugin, and keeps downloaded clips:
+lock screen you had, removes the shortcut and the plugin, and keeps downloaded clips:
 
 ```bash
 ~/.config/omarchy/plugins/io.github.dmitry-solomadin.aerial/uninstall
 ```
-
-| Shortcut | |
-|---|---|
-| `Super+Alt+A` | Open the Aerial window, also in the launcher as **Aerial** |
-| `Super+Alt+Z` | Start the screensaver now |
 
 ## The window
 

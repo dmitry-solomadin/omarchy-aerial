@@ -28,7 +28,7 @@ Usage: aerial <command>
                     and --clip previews one downloaded clip
   fetch [--budget 20G | --all | --clip FILE] [--jobs N] [--dry-run]
                     Download clips from Apple
-  install           Use aerial as the Omarchy screensaver and add its shortcuts
+  install           Use aerial as the Omarchy screensaver and add its shortcut
   uninstall         Go back to the stock screensaver, keeping downloaded clips
   status            Show what is installed and downloaded
   lock status|on|off|follow FILE|sync
@@ -215,7 +215,6 @@ install_bindings() {
   block=$(cat <<LUA
 $BINDINGS_BEGIN
 o.bind("SUPER + ALT + A", "Aerial", "omarchy-shell io.github.dmitry-solomadin.aerial open")
-o.bind("SUPER + ALT + Z", "Start screensaver", "$ROOT/bin/aerial start force")
 $BINDINGS_END
 LUA
 )
@@ -294,7 +293,7 @@ cmd_uninstall() {
   validate_bindings
   rm -rf "${SHIM_DIR:?}"
   [[ -L $HOME/.local/bin/aerial ]] && rm -f "$HOME/.local/bin/aerial"
-  echo "Back to the stock screensaver, and the shortcuts are gone."
+  echo "Back to the stock screensaver, and the shortcut is gone."
   echo "Clips are still in $DATA/videos ($(du -sh "$DATA/videos" 2>/dev/null | cut -f1)). Delete that folder to reclaim the space."
 }
 
