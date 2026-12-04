@@ -41,9 +41,26 @@ Item {
         if (window.visible) {
             for (const toplevel of ToplevelManager.toplevels.values)
                 if (toplevel.title === window.title) toplevel.activate()
+            show()
+        } else if (!floatRule.running) {
+            floatRule.running = true
         }
+    }
+    function show() {
         window.visible = true
         window.minimized = false
+    }
+    // The window floats by its own rule, as a marketplace install adds nothing to the
+    // user's config. Hyprland forgets runtime rules when its config reloads, so this is
+    // set before every open; being named, it replaces itself rather than piling up.
+    // Every Quickshell window shares one class, so it matches the title alone.
+    Process {
+        id: floatRule
+        command: ["hyprctl", "eval", 'hl.window_rule({ name = "io.github.dmitry-solomadin.aerial", enabled = true, '
+            + 'match = { title = "^' + window.title + '$" }, float = true, center = true, '
+            + 'size = "min(window_w,monitor_w*0.9) min(window_h,monitor_h*0.9)" })']
+        // A command that can't start reports no exit, and the window opens either way.
+        onRunningChanged: if (!running) root.show()
     }
     AerialWindow { id: window }
     function findItem(name) {

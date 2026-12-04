@@ -216,10 +216,6 @@ install_bindings() {
 $BINDINGS_BEGIN
 o.bind("SUPER + ALT + A", "Aerial", "omarchy-shell io.github.dmitry-solomadin.aerial open")
 o.bind("SUPER + ALT + Z", "Start screensaver", "$ROOT/bin/aerial start force")
--- Every Quickshell window shares one class, so this matches the title alone: a
--- class here would also take the others out of floating workspaces' rules.
--- Its own size when that fits, and never bigger than the screen it opens on.
-o.window({ title = "^Aerial\$" }, { float = true, center = true, size = "min(window_w,monitor_w*0.9) min(window_h,monitor_h*0.9)" })
 $BINDINGS_END
 LUA
 )
