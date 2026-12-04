@@ -5,6 +5,8 @@ replaces the terminal text effects with slow 4K footage, a clock, and Apple's
 location captions, and it comes with a window for choosing what plays. The window
 is a shell plugin, so it follows your theme, fonts and scaling live.
 
+![The Aerial window](preview.png)
+
 ## Install
 
 Requires Omarchy's Quickshell-based shell, `mpv`, `python3`, `ffmpeg`, `socat` and `jq`.
