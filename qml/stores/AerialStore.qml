@@ -182,13 +182,16 @@ QtObject {
     // ---- setting up. A plugin install from the marketplace only gives the window;
     // making Aerial the screensaver changes the user's config, so it waits for a click.
 
-    property bool setUp: true
+    // checking, yes or no. The window shows nothing while checking, which is only
+    // the first moment after the shell starts, and anything unclear counts as yes.
+    property string setupState: "checking"
     property bool settingUp: false
     property Process setupProcess: Process {
         command: [root.cli, "status", "--json"]
         stdout: StdioCollector {
-            onStreamFinished: root.setUp = Library.parseSetup(text).installed
+            onStreamFinished: root.setupState = Library.parseSetup(text).installed ? "yes" : "no"
         }
+        onRunningChanged: if (!running) Qt.callLater(() => { if (root.setupState === "checking") root.setupState = "yes" })
     }
     function refreshSetup() {
         if (!setupProcess.running) setupProcess.running = true

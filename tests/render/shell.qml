@@ -138,12 +138,12 @@ ShellRoot {
         }, first: () => {
             AerialStore.refreshSetup()
         }, report: () => {
-            console.log("fits setup notice shown=" + find("setupBanner").visible + " button=" + find("runSetup").text)
+            console.log("fits setup page shown=" + find("setupPage").visible + " app shown=" + find("appContent").visible + " button=" + find("runSetup").text)
         }},
         {name: "6h-set-up", act: () => {
             find("runSetup").clicked()
         }, report: () => {
-            console.log("fits after setting up: notice shown=" + find("setupBanner").visible + " settingUp=" + AerialStore.settingUp)
+            console.log("fits after setting up: setup page shown=" + find("setupPage").visible + " app shown=" + find("appContent").visible + " settingUp=" + AerialStore.settingUp)
         }},
         {name: "6f-lock-off", act: () => {
             find("lockOnToggle").activate()

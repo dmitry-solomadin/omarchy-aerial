@@ -25,8 +25,45 @@ Item {
         color: Commons.Color.background
     }
 
+    // Until Aerial is the screensaver, setting it up is all the window offers.
+    ColumnLayout {
+        objectName: "setupPage"
+        anchors.centerIn: parent
+        width: Math.min(parent.width - Style.space(48), Style.space(520))
+        visible: AerialStore.setupState === "no"
+        spacing: Style.space(16)
+
+        Label {
+            Layout.fillWidth: true
+            text: AerialStore.strings.t("setup.title")
+            font.pixelSize: Style.font.heading * 1.5
+            font.bold: true
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+        }
+        Label {
+            Layout.fillWidth: true
+            text: AerialStore.strings.t("setup.notice")
+            color: Tone.muted
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            elide: Text.ElideNone
+        }
+        ActionButton {
+            objectName: "runSetup"
+            Layout.alignment: Qt.AlignHCenter
+            Layout.topMargin: Style.space(8)
+            accented: true
+            enabled: !AerialStore.settingUp
+            text: AerialStore.strings.t(AerialStore.settingUp ? "setup.running" : "setup.action")
+            onClicked: AerialStore.runSetup()
+        }
+    }
+
     RowLayout {
+        objectName: "appContent"
         anchors.fill: parent
+        visible: AerialStore.setupState === "yes"
         spacing: 0
 
         SettingsColumn {
@@ -44,28 +81,6 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 0
-
-            RowLayout {
-                objectName: "setupBanner"
-                visible: !AerialStore.setUp
-                Layout.fillWidth: true
-                Layout.margins: Style.space(12)
-                Layout.bottomMargin: 0
-                spacing: Style.space(10)
-                Label {
-                    Layout.fillWidth: true
-                    text: AerialStore.strings.t("setup.notice")
-                    wrapMode: Text.Wrap
-                    elide: Text.ElideNone
-                }
-                ActionButton {
-                    objectName: "runSetup"
-                    accented: true
-                    enabled: !AerialStore.settingUp
-                    text: AerialStore.strings.t(AerialStore.settingUp ? "setup.running" : "setup.action")
-                    onClicked: AerialStore.runSetup()
-                }
-            }
 
             RowLayout {
                 objectName: "messageBanner"
