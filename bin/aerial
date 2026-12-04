@@ -262,18 +262,32 @@ captions=yes
 font=Adwaita Sans
 SETTINGS
 
-  # Last, as Aerial's lock reads the command and settings above. Writing to the plugins
-  # folder reloads plugins, which isn't safe under a live lock.
-  if [[ $(timeout 3 omarchy-shell lock isLocked 2>/dev/null) != true ]]; then
-    local fresh=""
-    [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]] || fresh=1
-    install_lock_plugin
-    default_lock_screen "$fresh"
-    # Explorer chosen in the window plays a clip.
-    [[ ! -e $STATE/lock-aerial-off && $(lock_screen_current 2>/dev/null) == explorer ]] && lock_on >/dev/null 2>&1
+  # Last, as Aerial's lock reads the command and settings above. From the window's Set
+  # up button it waits until the window closes, as it reloads every plugin, the window
+  # included.
+  if [[ -n ${AERIAL_LOCK_LATER:-} ]]; then
+    mkdir -p "$STATE"
+    : >"$STATE/lock-setup-pending"
+  else
+    install_lock_screen
   fi
 
   cmd_status
+}
+
+# Puts Aerial's lock screen in place and makes it the lock, as the default says.
+# Writing to the plugins folder reloads plugins, which isn't safe under a live lock,
+# so then it's left for later.
+install_lock_screen() {
+  [[ $(timeout 3 omarchy-shell lock isLocked 2>/dev/null) != true ]] || return 0
+  rm -f "$STATE/lock-setup-pending"
+  local fresh=""
+  [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]] || fresh=1
+  install_lock_plugin
+  default_lock_screen "$fresh"
+  # Explorer chosen in the window plays a clip.
+  [[ ! -e $STATE/lock-aerial-off && $(lock_screen_current 2>/dev/null) == explorer ]] && lock_on >/dev/null 2>&1
+  return 0
 }
 
 cmd_uninstall() {
@@ -285,7 +299,7 @@ cmd_uninstall() {
     [[ $before == explorer ]] || before=omarchy
     lock_screen_use "$before" >/dev/null 2>&1 || lock_screen_use omarchy || return 1
   fi
-  rm -f "$STATE/lock-before-aerial" "$STATE/lock-aerial-off"
+  rm -f "$STATE/lock-before-aerial" "$STATE/lock-aerial-off" "$STATE/lock-setup-pending"
   lock_enabled && lock_off
   rm -rf "${PLUGINS_DIR:?}/${LOCK_PLUGIN_ID:?}"
   remove_profile_lines
@@ -494,6 +508,8 @@ lock_screen_status() {
   jq -e --arg id "$EXPLORER_PLUGIN_ID" 'any(.[]; .id == $id)' <<<"$list" >/dev/null 2>&1 && explorer=true
   [[ -f ${AERIAL_QT_QML_DIR:-/usr/lib/qt6/qml}/QtMultimedia/qmldir ]] && multimedia=true
   [[ -e $STATE/lock-aerial-off ]] && off=true
+  # Set up from the window and waiting for it to close: show the lock it's getting.
+  [[ -e $STATE/lock-setup-pending && $multimedia == true && ($current == omarchy || $current == explorer) ]] && current=aerial
   jq -cn --arg current "$current" --argjson explorer "$explorer" --argjson multimedia "$multimedia" --argjson off "$off" \
     '{current: $current, explorerInstalled: $explorer, multimedia: $multimedia, off: $off}'
 }
@@ -564,6 +580,7 @@ lock_answers() {
 
 lock_screen_use() {
   local target=${1:-} previous id clones
+  rm -f "$STATE/lock-setup-pending"
   case $target in
   omarchy | explorer | aerial) ;;
   *) usage >&2; return 2 ;;
@@ -659,6 +676,7 @@ default_lock_screen() {
 # remembered so installing again doesn't turn it back on.
 lock_screen_off() {
   local before
+  rm -f "$STATE/lock-setup-pending"
   before=$(cat "$STATE/lock-before-aerial" 2>/dev/null)
   [[ $before == explorer ]] || before=omarchy
   if [[ $(lock_screen_current) == aerial ]]; then
@@ -729,6 +747,12 @@ cmd_lock_screen() {
     lock_screen_off
     ;;
   check) lock_screen_check ;;
+  # Run by the plugin when its window closes or the shell starts, after Set up.
+  finish-setup)
+    [[ -e $STATE/lock-setup-pending ]] || exit 0
+    trap '' PIPE HUP TERM
+    install_lock_screen >>"$STATE/setup.log" 2>&1
+    ;;
   recover) lock_screen_recover ;;
   playlist) exec python3 -I "$ROOT/lib/aerial-fetch.py" --playlist --clock-format "$(hour_format)" ;;
   *) usage >&2; exit 2 ;;
@@ -755,17 +779,11 @@ start) shift; cmd_start "$@" ;;
 play) shift; cmd_play "$@" ;;
 fetch) shift; exec python3 -I "$ROOT/lib/aerial-fetch.py" "$@" ;;
 install) cmd_install ;;
-# The window's Set up button. Installing writes to the plugins folder, which reloads
-# the shell's plugins and kills whatever the window started, so the work happens in
-# its own session. The window closes with that reload, and is opened again at the end.
-setup) setsid -w "$ROOT/bin/aerial" setup-run ;;
-setup-run)
-  trap '' PIPE HUP TERM
+# The window's Set up button: everything but the lock screen, which is installed once
+# the window closes (lock-screen finish-setup), so the window stays open meanwhile.
+setup)
   mkdir -p "$STATE"
-  cmd_install >"$STATE/setup.log" 2>&1
-  code=$?
-  timeout 3 omarchy-shell io.github.dmitry-solomadin.aerial open >/dev/null 2>&1
-  exit "$code"
+  AERIAL_LOCK_LATER=1 cmd_install >"$STATE/setup.log" 2>&1
   ;;
 uninstall) cmd_uninstall ;;
 status) shift; cmd_status "$@" ;;

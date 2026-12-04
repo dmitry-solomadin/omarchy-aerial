@@ -37,6 +37,17 @@ Item {
         running: true
         onTriggered: Quickshell.execDetached([decodeURIComponent(Qt.resolvedUrl("../bin/aerial").toString().replace("file://", "")), "lock-screen", "check"])
     }
+    // Aerial's lock screen, after Set up, goes in once nothing of Aerial's is on
+    // screen, as putting it in place reloads every plugin. Detached, as it reloads
+    // this one too.
+    function finishSetup() {
+        Quickshell.execDetached([decodeURIComponent(Qt.resolvedUrl("../bin/aerial").toString().replace("file://", "")), "lock-screen", "finish-setup"])
+    }
+    Connections {
+        target: window
+        function onVisibleChanged() { if (!window.visible) root.finishSetup() }
+    }
+    Component.onCompleted: finishSetup()
     function open() {
         if (window.visible) {
             for (const toplevel of ToplevelManager.toplevels.values)

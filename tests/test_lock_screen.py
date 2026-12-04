@@ -228,14 +228,28 @@ class LockScreenTests(unittest.TestCase):
         self.assertEqual(self.aerial("install", **standard).returncode, 0)
         self.assertEqual(json.loads(self.aerial("status", "--json", **standard).stdout), {"installed": True})
 
-    def test_setup_installs_and_opens_the_window_again(self):
+    def test_setup_leaves_the_plugins_folder_alone_until_the_window_closes(self):
+        # Writing there reloads every plugin, the window included.
         standard = self.standard_data()
         result = self.aerial("setup", **standard)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(self.aerial("status", "--json", **standard).stdout), {"installed": True})
-        self.assertEqual(self.current(), "aerial")
-        self.assertIn("shell io.github.dmitry-solomadin.aerial open", self.calls())
         self.assertIn("Installed: yes", (self.home / "state/aerial/setup.log").read_text())
+        self.assertFalse((self.plugins / LOCK_ID).exists())
+        self.assertEqual(self.current(), "aerial", "the window shows the lock it's getting")
+        self.assertEqual(self.aerial("lock-screen", "finish-setup", **standard).returncode, 0)
+        self.assertTrue((self.plugins / LOCK_ID).is_dir())
+        self.assertEqual(self.current(), "aerial")
+        self.assertEqual(self.explorer_entry(), None)
+        self.assertFalse((self.home / "state/aerial/lock-setup-pending").exists())
+
+    def test_a_choice_made_before_the_window_closes_is_kept(self):
+        standard = self.standard_data()
+        self.aerial("setup", **standard)
+        self.assertEqual(self.aerial("lock-screen", "off").returncode, 0)
+        self.aerial("lock-screen", "finish-setup", **standard)
+        self.assertEqual(self.current(), "explorer")
+        self.assertFalse((self.plugins / LOCK_ID).exists())
 
     def test_installing_makes_aerial_the_lock(self):
         self.write_config({"plugins": [], "disabledPlugins": []})
