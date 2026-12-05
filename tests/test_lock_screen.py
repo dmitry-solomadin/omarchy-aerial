@@ -24,6 +24,7 @@ log() { echo "omarchy $*" >>"$FAKE_DIR/calls"; }
 write() { jq "$@" "$config" >"$config.w" && cat "$config.w" >"$config" && rm -f "$config.w"; }
 if [[ $1 == restart ]]; then log "$@"; exit 0; fi
 [[ $1 == plugin ]] || exit 1
+[[ -n ${FAKE_LIST_DOWN:-} && $2 == list ]] && exit 1
 case $2 in
   list)
     plugins="$HOME/.config/omarchy/plugins"
@@ -223,6 +224,9 @@ class LockScreenTests(unittest.TestCase):
         self.assertEqual(self.current(), "omarchy")
 
     def test_the_wrong_lock_answering_means_it_did_not_work(self):
+        # The copy is in place already, as it's only ever replaced under a working lock.
+        self.use("aerial")
+        self.use("explorer")
         result = self.use("aerial", FAKE_WRONG="1")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.current(), "omarchy")
@@ -394,6 +398,8 @@ class LockScreenTests(unittest.TestCase):
         self.assertNotIn(LOCK_ID, [entry["id"] for entry in self.read_config()["plugins"]])
 
     def test_when_the_previous_lock_fails_too_stock_takes_over(self):
+        self.use("aerial")
+        self.use("explorer")
         result = self.use("aerial", FAKE_BROKEN=f"{LOCK_ID},{EXPLORER_ID}")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.current(), "omarchy")
@@ -415,6 +421,8 @@ class LockScreenTests(unittest.TestCase):
         self.assertEqual(self.current(), "omarchy")
 
     def test_when_no_lock_answers_after_a_failed_switch_it_says_so(self):
+        self.use("aerial")
+        self.use("explorer")
         result = self.use("aerial", FAKE_ALL_BROKEN="1")
         self.assertEqual(result.returncode, 1)
         self.assertIn("aerial lock-screen recover", json.loads(result.stdout.splitlines()[-1])["message"])
@@ -479,6 +487,26 @@ class LockScreenTests(unittest.TestCase):
         self.aerial("install", FAKE_DOWN="1")
         self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists())
         self.assertEqual(self.current(), "aerial")
+
+    def test_the_copy_is_not_replaced_unless_another_lock_is_confirmed_working(self):
+        self.use("aerial")
+        self.use("explorer")
+        (self.plugins / LOCK_ID / "GOOD").write_text("")
+        self.aerial("install", FAKE_BROKEN=EXPLORER_ID)
+        self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists())
+
+    def test_uninstalling_without_knowing_the_lock_changes_nothing(self):
+        self.use("aerial")
+        result = self.aerial("uninstall", FAKE_LIST_DOWN="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue((self.plugins / LOCK_ID / "manifest.json").exists())
+        self.assertEqual(self.current(), "aerial")
+
+    def test_turning_it_off_without_knowing_the_lock_changes_nothing(self):
+        self.use("aerial")
+        self.assertEqual(self.aerial("lock-screen", "off", FAKE_LIST_DOWN="1").returncode, 1)
+        self.assertEqual(self.current(), "aerial")
+        self.assertFalse((self.home / "state/aerial/lock-aerial-off").exists())
 
     def test_an_update_while_aerial_is_not_in_use_just_replaces_it(self):
         self.use("aerial")

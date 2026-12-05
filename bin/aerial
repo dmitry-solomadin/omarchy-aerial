@@ -326,8 +326,12 @@ install_lock_screen() {
 
 cmd_uninstall() {
   # Removing Aerial's lock screen while it's active would leave nothing to lock with,
-  # so this goes back to the lock that was active before it.
-  if [[ $(lock_screen_current 2>/dev/null) == aerial ]]; then
+  # so this goes back to the lock that was active before it. Not knowing which lock is
+  # active means not touching any.
+  local current
+  current=$(lock_screen_current 2>/dev/null) ||
+    { echo "aerial: the shell didn't say which lock is active, so nothing was changed. Try again, or run aerial lock-screen recover." >&2; return 1; }
+  if [[ $current == aerial ]]; then
     local before
     before=$(cat "$STATE/lock-before-aerial" 2>/dev/null)
     [[ $before == explorer ]] || before=omarchy
@@ -607,18 +611,30 @@ lock_plugin_outdated() {
   ! diff -rq "$staged" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" >/dev/null 2>&1
 }
 
-# Puts this version's copy of the lock in place. Only ever while it isn't the lock in
-# use: install_lock_screen hands over first, and lock_screen_use only installs it on
-# the way to switching to it.
+# Puts this version's copy of the lock in place. Only ever while another lock is
+# confirmed in use and answering, so these are never the files the screen depends on:
+# install_lock_screen hands over first, and lock_screen_use only installs it on the way
+# to switching to it. A copy already there is swapped out in one step, so the plugins
+# folder always holds a whole copy.
 install_lock_plugin() {
-  local fresh="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.new"
-  [[ $(lock_screen_current 2>/dev/null) != aerial ]] || return 1
-  lock_plugin_outdated || { rm -rf "${LOCK_PLUGIN_STAGED:?}"; return 0; }
-  mkdir -p "$PLUGINS_DIR"
+  local fresh="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.new" current
+  # Left by a run that was cut short. The copy in place is whole either way.
   rm -rf "${fresh:?}"
+  lock_plugin_outdated || { rm -rf "${LOCK_PLUGIN_STAGED:?}"; return 0; }
+  if ! current=$(lock_screen_current 2>/dev/null) || [[ $current == aerial || $current == none ]] ||
+    ! lock_answers "$current"; then
+    rm -rf "${LOCK_PLUGIN_STAGED:?}"
+    return 1
+  fi
+  mkdir -p "$PLUGINS_DIR"
   mv "$LOCK_PLUGIN_STAGED" "$fresh" 2>/dev/null || { cp -r "$LOCK_PLUGIN_STAGED" "$fresh" && rm -rf "${LOCK_PLUGIN_STAGED:?}"; } || return 1
-  rm -rf "${PLUGINS_DIR:?}/${LOCK_PLUGIN_ID:?}"
-  mv "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || return 1
+  if [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]]; then
+    mv --exchange --no-target-directory "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || { rm -rf "${fresh:?}"; return 1; }
+  else
+    mv --no-target-directory "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || { rm -rf "${fresh:?}"; return 1; }
+  fi
+  # Now the old copy, which nothing uses.
+  rm -rf "${fresh:?}"
   LOCK_PLUGIN_WRITTEN=1
 }
 
@@ -785,10 +801,11 @@ default_lock_screen() {
 # The window's off switch: back to the lock Aerial replaced, Explorer or Omarchy's, and
 # remembered so installing again doesn't turn it back on.
 lock_screen_off() {
-  local before
+  local before current
   before=$(cat "$STATE/lock-before-aerial" 2>/dev/null)
   [[ $before == explorer ]] || before=omarchy
-  if [[ $(lock_screen_current) == aerial ]]; then
+  current=$(lock_screen_current) || { lock_screen_fail "the shell didn't answer"; return 1; }
+  if [[ $current == aerial ]]; then
     lock_screen_use "$before" || { [[ $before == omarchy ]] || lock_screen_use omarchy; } || return 1
   fi
   # Explorer gets its own video back.
