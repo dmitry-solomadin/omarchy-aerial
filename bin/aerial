@@ -859,7 +859,6 @@ cmd_lock_screen() {
     lock_screen_off
     ;;
   check) lock_screen_check ;;
-  # Run by the plugin when its window closes or the shell starts, after Set up.
   recover) lock_screen_recover ;;
   playlist) exec python3 -I "$ROOT/lib/aerial-fetch.py" --playlist --clock-format "$(hour_format)" ;;
   *) usage >&2; exit 2 ;;
