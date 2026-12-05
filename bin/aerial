@@ -164,6 +164,9 @@ cmd_play() {
     esac
   done
 
+  # Only a clip in the videos folder, which also keeps it from adding options below.
+  [[ -z $clip ]] || managed_clip "$clip" || { echo "aerial: not a clip here: $clip" >&2; exit 2; }
+
   # Options here win over the settings file, which is how a preview overrides it.
   local script_opts="aerial-data=$DATA,aerial-state=$STATE,aerial-config=$CONFIG,aerial-index=$index,aerial-count=$count,aerial-seed=$seed"
   script_opts+=",aerial-cli=$ROOT/bin/aerial,aerial-clock_format=$(hour_format)"
@@ -302,6 +305,11 @@ install_lock_screen() {
   local fresh=""
   [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]] || fresh=1
   install_lock_plugin
+  # A new copy of the active lock has to load and answer, or stock takes over.
+  if [[ -n $LOCK_PLUGIN_WRITTEN ]]; then
+    sleep 1
+    lock_screen_check
+  fi
   default_lock_screen "$fresh"
   # Explorer chosen in the window plays a clip.
   [[ ! -e $STATE/lock-aerial-off && $(lock_screen_current 2>/dev/null) == explorer ]] && lock_on >/dev/null 2>&1
@@ -396,6 +404,12 @@ plain_name() {
   [[ -n $1 && $1 != */* && $1 != .* ]]
 }
 
+# A clip that can be shown: a regular file right in the videos folder, and not a link,
+# which could lead anywhere.
+managed_clip() {
+  plain_name "$1" && [[ -f $DATA/videos/$1 && ! -L $DATA/videos/$1 ]]
+}
+
 config_value() {
   [[ -f $CONFIG ]] || return 0
   sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*\$/\\1/p" "$CONFIG" | tail -n 1
@@ -406,13 +420,13 @@ config_value() {
 lock_pick_clip() {
   local kept recent first
   kept=$(config_value clip)
-  if [[ $(config_value mode) == one ]] && plain_name "$kept" && [[ -f $DATA/videos/$kept ]]; then
+  if [[ $(config_value mode) == one ]] && managed_clip "$kept"; then
     printf '%s' "$DATA/videos/$kept"
     return 0
   fi
   if [[ -f $STATE/recent ]]; then
     recent=$(tail -n 1 "$STATE/recent")
-    plain_name "$recent" && [[ -f $DATA/videos/$recent ]] && { printf '%s' "$DATA/videos/$recent"; return 0; }
+    managed_clip "$recent" && { printf '%s' "$DATA/videos/$recent"; return 0; }
   fi
   first=$(find "$DATA/videos" -maxdepth 1 -type f -name '*.mov' 2>/dev/null | sort | head -n 1)
   [[ -n $first ]] && printf '%s' "$first"
@@ -460,7 +474,7 @@ lock_off() {
 # The screensaver moved on to this clip, so the lock follows it.
 lock_follow() {
   local clip=${1:-}
-  plain_name "$clip" && [[ -f $DATA/videos/$clip ]] || return 0
+  managed_clip "$clip" || return 0
   lock_enabled || return 0
   lock_ipc setVideo "$DATA/videos/$clip" >/dev/null
 }
@@ -472,9 +486,9 @@ lock_sync() {
   lock_enabled || return 0
   current=$(lock_video)
   kept=$(config_value clip)
-  if [[ $(config_value mode) == one ]] && plain_name "$kept" && [[ -f $DATA/videos/$kept ]]; then
+  if [[ $(config_value mode) == one ]] && managed_clip "$kept"; then
     clip="$DATA/videos/$kept"
-  elif [[ -f $current ]]; then
+  elif [[ $current == "$DATA/videos/"* ]] && managed_clip "${current#"$DATA/videos/"}"; then
     return 0
   else
     clip=$(lock_pick_clip)
@@ -614,6 +628,30 @@ session_unlocked() {
   [[ $code == 1 ]]
 }
 
+# Turns on one of the locks lock_screen_current names, with its settings put back.
+lock_screen_enable() {
+  case $1 in
+  "" | none) return 1 ;;
+  omarchy) omarchy plugin enable omarchy.lock >/dev/null ;;
+  aerial) omarchy plugin enable "$LOCK_PLUGIN_ID" >/dev/null ;;
+  explorer) omarchy plugin enable "$EXPLORER_PLUGIN_ID" >/dev/null && restore_plugin_entry "$EXPLORER_PLUGIN_ID" ;;
+  *) omarchy plugin enable "$1" >/dev/null && restore_plugin_entry "$1" ;;
+  esac
+}
+
+# Turns off one of the lock clones lock_screen_current names, keeping its settings aside.
+lock_screen_disable() {
+  local id=$1
+  case $1 in
+  "" | none | omarchy) return 0 ;;
+  aerial) id=$LOCK_PLUGIN_ID ;;
+  explorer) id=$EXPLORER_PLUGIN_ID ;;
+  esac
+  [[ $id == "$LOCK_PLUGIN_ID" ]] || stash_plugin_entry "$id"
+  omarchy plugin disable "$id" >/dev/null 2>&1
+  return 0
+}
+
 lock_screen_use() {
   local target=${1:-} previous id clones
   rm -f "$STATE/lock-setup-pending"
@@ -660,14 +698,7 @@ lock_screen_use() {
   # Choosing either of the window's locks turns Aerial back on.
   [[ $target == omarchy ]] || rm -f "$STATE/lock-aerial-off"
 
-  case $target in
-  omarchy) omarchy plugin enable omarchy.lock >/dev/null ;;
-  explorer)
-    omarchy plugin enable "$EXPLORER_PLUGIN_ID" >/dev/null
-    restore_plugin_entry "$EXPLORER_PLUGIN_ID"
-    ;;
-  aerial) omarchy plugin enable "$LOCK_PLUGIN_ID" >/dev/null ;;
-  esac
+  lock_screen_enable "$target"
 
   if lock_answers "$target" && [[ $(lock_screen_current) == "$target" ]]; then
     # Explorer, as chosen in the window, loops one of the clips. A design that can't
@@ -676,24 +707,29 @@ lock_screen_use() {
     return 0
   fi
 
-  # A machine that can't lock is the one outcome to avoid, so fall back to stock.
+  # A machine that can't lock is the one outcome to avoid. So back to the lock that
+  # worked, checked to answer, then stock if that doesn't answer now either.
   if [[ $target == explorer ]]; then
     stash_plugin_entry "$EXPLORER_PLUGIN_ID"
     omarchy plugin disable "$EXPLORER_PLUGIN_ID" >/dev/null 2>&1
   elif [[ $target == aerial ]]; then
     omarchy plugin disable "$LOCK_PLUGIN_ID" >/dev/null 2>&1
   fi
-  omarchy plugin enable omarchy.lock >/dev/null 2>&1
-  if ! lock_answers omarchy; then
-    # Said out loud, as locking would otherwise fail without anyone seeing it.
-    notify-send -u critical "Aerial" "No lock screen is answering. Run: aerial lock-screen recover" 2>/dev/null
-    lock_screen_fail "that lock screen didn't start, and neither did Omarchy's. Run aerial lock-screen recover, or omarchy restart shell"
-    return 1
-  fi
   # A running shell keeps the first version of a plugin it compiled, working or not.
   local hint=""
   [[ -n $LOCK_PLUGIN_WRITTEN ]] && hint=". If you just updated Aerial, run omarchy restart shell and try again"
-  lock_screen_fail "that lock screen didn't start, so Omarchy's is active instead$hint"
+  if lock_screen_enable "$previous" 2>/dev/null && lock_answers "$previous"; then
+    lock_screen_fail "that lock screen didn't start, so the previous one is back$hint"
+  elif [[ $previous != omarchy && $target != omarchy ]] && lock_screen_disable "$previous" &&
+    omarchy plugin enable omarchy.lock >/dev/null 2>&1 && lock_answers omarchy; then
+    lock_screen_fail "that lock screen didn't start, and neither did the previous one, so Omarchy's is active instead$hint"
+  else
+    # Nothing answers, so at least everything is left as it was.
+    lock_screen_enable "$previous" 2>/dev/null
+    # Said out loud, as locking would otherwise fail without anyone seeing it.
+    notify-send -u critical "Aerial" "No lock screen is answering. Run: aerial lock-screen recover" 2>/dev/null
+    lock_screen_fail "no lock screen answers, so the previous one is left on. Run aerial lock-screen recover, or omarchy restart shell"
+  fi
 }
 
 # Aerial's lock is the default. The window doesn't offer Omarchy's, so that's replaced

@@ -138,7 +138,8 @@ class LockTests(unittest.TestCase):
     def test_a_kept_clip_outside_the_videos_folder_is_never_shown(self):
         outside = self.home / "data/aerial/outside.mov"
         outside.write_bytes(b"x")
-        for kept in (str(outside), "../outside.mov"):
+        (self.videos / "link-3.mov").symlink_to(outside)
+        for kept in (str(outside), "../outside.mov", "link-3.mov"):
             self.config.write_text(f"mode=one\nclip={kept}\n")
             (self.state / "recent").write_text(f"{kept}\n")
             self.aerial("on")
@@ -210,7 +211,8 @@ class LockTests(unittest.TestCase):
     def test_follow_ignores_anything_but_a_clip_here(self):
         self.aerial("on")
         before = self.video()
-        for name in ("../../secret.mov", "/etc/passwd", "missing.mov", ""):
+        (self.videos / "link-3.mov").symlink_to("/etc/passwd")
+        for name in ("../../secret.mov", "/etc/passwd", "missing.mov", "", "link-3.mov"):
             self.aerial("follow", name)
             self.assertEqual(self.video(), before, name)
 

@@ -100,7 +100,10 @@ class PlayerTests(unittest.TestCase):
     def test_a_kept_clip_outside_the_videos_folder_is_never_played(self):
         outside = self.data / "outside.mov"
         outside.write_bytes((self.data / "videos/sea-1.mov").read_bytes())
-        for clip in (str(outside), "../outside.mov"):
+        link = self.data / "videos/link-4.mov"
+        link.symlink_to(outside)
+        self.addCleanup(link.unlink)
+        for clip in (str(outside), "../outside.mov", "link-4.mov"):
             played = self.play(f"mode=one\nclip={clip}\n")
             self.assertEqual(played["count"], 3, clip)
             self.assertIn(played["file"], self.clips, clip)

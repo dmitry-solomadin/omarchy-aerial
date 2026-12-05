@@ -145,6 +145,9 @@ class Session:
         self.conf.parent.mkdir(parents=True)
         (self.home / ".local/bin").mkdir(parents=True)
         (self.home / ".local/bin/aerial").symlink_to(ROOT / "bin/aerial")
+        # Aerial's lock runs the command from the plugin folder.
+        (self.home / ".config/omarchy/plugins").mkdir(parents=True)
+        (self.home / ".config/omarchy/plugins" / AERIAL_ID).symlink_to(ROOT)
         self.stubs.mkdir()
         self.log.write_text("")
 
@@ -617,7 +620,11 @@ def real_clip(session):
     print(f"\n-- a real 4K clip: {real[0].name}", flush=True)
     for path in session.videos.iterdir():
         path.unlink()
-    (session.videos / real[0].name).symlink_to(real[0])
+    # A link would be skipped, as it could lead anywhere, so a hard link or a copy.
+    try:
+        os.link(real[0], session.videos / real[0].name)
+    except OSError:
+        shutil.copyfile(real[0], session.videos / real[0].name)
     session.configure()
     session.lock()
     time.sleep(6)
@@ -642,7 +649,8 @@ def the_chooser_in_a_real_shell(session):
     session.configure()
     plugins = session.home / ".config/omarchy/plugins"
     plugins.mkdir(parents=True, exist_ok=True)
-    (plugins / AERIAL_ID).symlink_to(ROOT)
+    if not (plugins / AERIAL_ID).is_symlink():
+        (plugins / AERIAL_ID).symlink_to(ROOT)
     real_explorer = Path(HOST_ENV["HOME"]) / ".config/omarchy/plugins" / EXPLORER_ID
     if not real_explorer.is_dir():
         note("Lock Screen Explorer isn't installed here, skipping")

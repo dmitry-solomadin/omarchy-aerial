@@ -104,8 +104,24 @@ local function wanted_categories()
   return any and wanted or nil
 end
 
-local function find_clips()
-  local names = utils.readdir(utils.join_path(opts.data, "videos"), "files") or {}
+-- Clips are regular files right in the videos folder. A link could lead anywhere, and
+-- readdir can't tell one apart, so find lists them.
+local function clip_files()
+  local result = mp.command_native({
+    name = "subprocess",
+    args = { "find", "-H", utils.join_path(opts.data, "videos"), "-mindepth", "1", "-maxdepth", "1",
+             "-type", "f", "-printf", "%f\n" },
+    capture_stdout = true,
+    playback_only = false,
+  })
+  local names = {}
+  for name in ((result and result.status == 0 and result.stdout) or ""):gmatch("[^\n]+") do
+    table.insert(names, name)
+  end
+  return names
+end
+
+local function find_clips(names)
   local wanted = wanted_categories()
   local all, filtered = {}, {}
   table.sort(names)
@@ -127,18 +143,17 @@ end
 -- not replay what the last one showed. Monitors share a seed and each starts at
 -- a different offset, so they show different clips.
 local function build_playlist()
+  local files = clip_files()
   if opts.mode == "one" and opts.clip ~= "" then
-    -- A file name in the videos folder, never a path that leads out of it.
-    local plain = not opts.clip:find("/", 1, true) and opts.clip:sub(1, 1) ~= "."
-    local info = plain and utils.file_info(utils.join_path(utils.join_path(opts.data, "videos"), opts.clip))
-    if info and info.is_file then
-      return { opts.clip }
+    -- Only one of those files, never a path that leads out of the folder.
+    for _, name in ipairs(files) do
+      if name == opts.clip then return { opts.clip } end
     end
     -- It may have been deleted or still be downloading, and cycling beats a blank screen.
     msg.warn("kept clip not found, cycling instead: " .. opts.clip)
   end
 
-  local clips = find_clips()
+  local clips = find_clips(files)
   math.randomseed(opts.seed)
   for i = #clips, 2, -1 do
     local j = math.random(i)

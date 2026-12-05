@@ -363,7 +363,7 @@ def report_library():
     """What the Aerial window needs to know about this machine, as one JSON object."""
     VIDEOS.mkdir(parents=True, exist_ok=True)
     clips = {entry.name: entry.stat().st_size for entry in os.scandir(VIDEOS)
-             if entry.is_file() and CATALOG_NAME.fullmatch(entry.name)}
+             if entry.is_file(follow_symlinks=False) and CATALOG_NAME.fullmatch(entry.name)}
     thumbnails = sorted(entry.name for entry in os.scandir(THUMBNAILS) if not entry.name.startswith(".")) if THUMBNAILS.exists() else []
     catalog_age = time.time() - CATALOG.stat().st_mtime if CATALOG.exists() else None
     print(json.dumps({
@@ -409,7 +409,8 @@ def report_playlist(clock_format):
     """What the lock screen should play, following the same settings as the screensaver."""
     config = read_config()
     catalog = read_catalog_if_present()
-    names = sorted(entry.name for entry in os.scandir(VIDEOS) if entry.is_file()
+    # Regular files right in the folder, as a link could lead anywhere.
+    names = sorted(entry.name for entry in os.scandir(VIDEOS) if entry.is_file(follow_symlinks=False)
                    and Path(entry.name).suffix.lower() in VIDEO_EXTENSIONS) if VIDEOS.exists() else []
 
     kept = config.get("clip", "")

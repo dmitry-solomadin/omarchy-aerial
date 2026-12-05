@@ -797,7 +797,8 @@ Item {
 
   Process {
     id: clipsProc
-    command: [root.home + "/.local/bin/aerial", "lock-screen", "playlist"]
+    // Aerial's own command, from its plugin folder, not whatever is on the PATH.
+    command: [root.home + "/.config/omarchy/plugins/io.github.dmitry-solomadin.aerial/bin/aerial", "lock-screen", "playlist"]
     stdout: StdioCollector { id: clipsOutput; waitForEnd: true }
     onExited: root.applyClips(clipsOutput.text)
   }

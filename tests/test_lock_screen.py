@@ -64,7 +64,8 @@ if [[ $1 == lock ]]; then
       ;;
     status)
       # A plugin that fails to load leaves nothing answering.
-      [[ -n ${FAKE_BROKEN:-} ]] && jq -e --arg id "$FAKE_BROKEN" 'any(.plugins[]?; .id == $id)' "$config" >/dev/null && exit 1
+      # FAKE_BROKEN lists them, separated by commas.
+      [[ -n ${FAKE_BROKEN:-} ]] && jq -e --arg ids "$FAKE_BROKEN" '($ids | split(",")) as $broken | any(.plugins[]?; .id as $id | $broken | index($id))' "$config" >/dev/null && exit 1
       [[ -n ${FAKE_ALL_BROKEN:-} ]] && exit 1
       # With FAKE_WRONG, the stock lock still holds the command whatever is enabled.
       [[ -n ${FAKE_WRONG:-} ]] && { echo '{"passwordPam": true}'; exit 0; }
@@ -389,14 +390,22 @@ class LockScreenTests(unittest.TestCase):
         self.assertIn("qt6-multimedia", json.loads(result.stdout)["message"])
         self.assertEqual(self.current(), "explorer")
 
-    def test_a_lock_that_fails_to_start_falls_back_to_omarchy(self):
+    def test_a_lock_that_fails_to_start_puts_the_previous_one_back(self):
         result = self.use("aerial", FAKE_BROKEN=LOCK_ID)
         self.assertEqual(result.returncode, 1)
         message = json.loads(result.stdout.splitlines()[-1])
         self.assertEqual(message["event"], "error")
         self.assertIn("omarchy restart shell", message["message"])
-        self.assertEqual(self.current(), "omarchy")
+        self.assertEqual(self.current(), "explorer")
+        self.assertEqual(self.explorer_entry(), self.settings)
         self.assertNotIn(LOCK_ID, [entry["id"] for entry in self.read_config()["plugins"]])
+
+    def test_when_the_previous_lock_fails_too_stock_takes_over(self):
+        result = self.use("aerial", FAKE_BROKEN=f"{LOCK_ID},{EXPLORER_ID}")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.current(), "omarchy")
+        self.assertEqual(self.use("explorer").returncode, 0)
+        self.assertEqual(self.explorer_entry(), self.settings)
 
     def test_never_switches_when_it_cannot_tell_whether_the_session_is_locked(self):
         for session in ("0", "2"):
@@ -417,6 +426,8 @@ class LockScreenTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("aerial lock-screen recover", json.loads(result.stdout.splitlines()[-1])["message"])
         self.assertIn("notify -u critical", (self.fake / "calls").read_text())
+        self.assertEqual(self.current(), "explorer", "the previous lock is left on")
+        self.assertEqual(self.explorer_entry(), self.settings)
 
     def test_installing_leaves_someone_elses_aerial_command_alone(self):
         standard = self.standard_data()
@@ -515,7 +526,7 @@ class LockScreenTests(unittest.TestCase):
         self.use("aerial")
         result = self.use("explorer", FAKE_BROKEN=EXPLORER_ID)
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.current(), "omarchy")
+        self.assertEqual(self.current(), "aerial")
         self.assertEqual(self.use("explorer").returncode, 0)
         self.assertEqual(self.explorer_entry(), self.settings)
 
@@ -580,6 +591,14 @@ class PlaylistTests(unittest.TestCase):
 
     def test_cycling_plays_everything_but_partial_and_other_files(self):
         self.assertEqual(self.names(self.playlist()), ["city-2.mov", "mine.mp4", "sea-1.mov"])
+
+    def test_a_link_in_the_videos_folder_is_never_played(self):
+        outside = self.data / "outside.mov"
+        outside.write_bytes(b"x")
+        (self.videos / "link-3.mov").symlink_to(outside)
+        (self.videos / "inside-4.mov").symlink_to(self.videos / "sea-1.mov")
+        self.assertEqual(self.names(self.playlist()), ["city-2.mov", "mine.mp4", "sea-1.mov"])
+        self.assertEqual(self.names(self.playlist("mode=one\nclip=link-3.mov\n")), ["city-2.mov", "mine.mp4", "sea-1.mov"])
 
     def test_a_looping_clip_is_the_only_one(self):
         self.assertEqual(self.names(self.playlist("mode=one\nclip=city-2.mov\n")), ["city-2.mov"])
