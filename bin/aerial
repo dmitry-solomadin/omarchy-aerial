@@ -302,12 +302,14 @@ SETTINGS
 install_lock_screen() {
   session_unlocked || return 0
   rm -f "$STATE/lock-setup-pending"
-  local fresh=""
+  local fresh="" active
   [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]] || fresh=1
-  install_lock_plugin
-  if [[ -n $LOCK_PLUGIN_WRITTEN ]]; then
-    sleep 1
-    settle_lock_plugin
+  # Which lock is active decides how a new copy is checked, so it's known before any
+  # file changes, and nothing changes without knowing.
+  active=$(lock_screen_current 2>/dev/null) || { echo "Lock:      not updated, as the shell didn't answer"; return 0; }
+  # After a rollback, trying Aerial's again would only repeat the update.
+  if install_lock_plugin && ! settle_lock_plugin "$active"; then
+    return 0
   fi
   default_lock_screen "$fresh"
   # Explorer chosen in the window plays a clip.
@@ -580,41 +582,72 @@ restore_plugin_entry() {
 
 LOCK_PLUGIN_WRITTEN=""
 LOCK_PLUGIN_KEPT="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.kept"
+
+# Each copy of the lock carries an id of its contents, which its status reports, so a
+# check can tell the new copy answering from the old one still running.
+lock_copy_id() {
+  sed -n -E 's/^[[:space:]]*readonly property string copyId: "([0-9a-f]*)"$/\1/p' "$1/Service.qml" 2>/dev/null | head -n 1
+}
+
+# Puts the current copy of the lock in place. An existing copy is swapped out in one
+# step, so the plugins folder always holds one, and kept aside until settle_lock_plugin
+# knows the new one works.
 install_lock_plugin() {
-  local fresh="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.new" staged="$STATE/lock-staged"
+  local fresh="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.new" staged="$STATE/lock-staged" id
+  # An update that was cut short left the copy that worked aside, so that goes back first.
+  if [[ -d $LOCK_PLUGIN_KEPT ]]; then
+    if [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]]; then
+      mv --exchange --no-target-directory "$LOCK_PLUGIN_KEPT" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || return 1
+      rm -rf "${LOCK_PLUGIN_KEPT:?}"
+    else
+      mv --no-target-directory "$LOCK_PLUGIN_KEPT" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || return 1
+    fi
+  fi
   # Staged outside the plugins folder, as writing there reloads the shell's plugins.
   mkdir -p "$STATE"
   rm -rf "${staged:?}"
   cp -rL "$ROOT/lock" "$staged" && mv "$staged/plugin.json" "$staged/manifest.json" || return 1
+  id=$(cd "$staged" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+  sed -i -E "s/^([[:space:]]*readonly property string copyId: )\"\"\$/\1\"$id\"/" "$staged/Service.qml"
+  [[ $(lock_copy_id "$staged") == "$id" ]] || return 1
   diff -rq "$staged" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" >/dev/null 2>&1 && { rm -rf "${staged:?}"; return 0; }
   mkdir -p "$PLUGINS_DIR"
   rm -rf "${fresh:?}"
   mv "$staged" "$fresh" 2>/dev/null || { cp -r "$staged" "$fresh" && rm -rf "${staged:?}"; } || return 1
-  # The copy in place is kept aside, not deleted, until its replacement is known to work.
-  rm -rf "${LOCK_PLUGIN_KEPT:?}"
-  if [[ -e $PLUGINS_DIR/$LOCK_PLUGIN_ID ]]; then
-    mv "$PLUGINS_DIR/$LOCK_PLUGIN_ID" "$LOCK_PLUGIN_KEPT" || { rm -rf "${fresh:?}"; return 1; }
-  fi
-  if ! mv "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID"; then
-    [[ -e $LOCK_PLUGIN_KEPT ]] && mv "$LOCK_PLUGIN_KEPT" "$PLUGINS_DIR/$LOCK_PLUGIN_ID"
-    rm -rf "${fresh:?}"
-    return 1
+  if [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]]; then
+    mv --exchange --no-target-directory "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || { rm -rf "${fresh:?}"; return 1; }
+    mv --no-target-directory "$fresh" "$LOCK_PLUGIN_KEPT" || return 1
+  else
+    mv --no-target-directory "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || { rm -rf "${fresh:?}"; return 1; }
   fi
   LOCK_PLUGIN_WRITTEN=1
 }
 
-# After a new copy: if it's the active lock, it has to answer. Otherwise the copy that
-# worked goes back, and if even that doesn't answer, stock takes over.
+# After install_lock_plugin, given the lock that was active before it. The copy kept
+# aside goes only once the new one is known to work, or nothing depends on it.
 settle_lock_plugin() {
-  if [[ -e $LOCK_PLUGIN_KEPT && $(lock_screen_current 2>/dev/null) == aerial ]] && ! lock_answers aerial; then
-    rm -rf "${PLUGINS_DIR:?}/${LOCK_PLUGIN_ID:?}"
-    mv "$LOCK_PLUGIN_KEPT" "$PLUGINS_DIR/$LOCK_PLUGIN_ID"
-    sleep 1
-    lock_answers aerial ||
-      notify-send -u critical "Aerial" "Its updated lock screen didn't start, so the previous one is back. Run omarchy restart shell and install again." 2>/dev/null
+  local active=$1 old
+  [[ -d $LOCK_PLUGIN_KEPT ]] || return 0
+  if [[ $active != aerial ]] || lock_answers aerial "$(lock_copy_id "$PLUGINS_DIR/$LOCK_PLUGIN_ID")"; then
+    rm -rf "${LOCK_PLUGIN_KEPT:?}"
+    return 0
   fi
+  # The new copy isn't the one answering, which includes the shell not answering at
+  # all, so the copy that worked goes back in one swap.
+  old=$(lock_copy_id "$LOCK_PLUGIN_KEPT")
+  mv --exchange --no-target-directory "$LOCK_PLUGIN_KEPT" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || return 1
   rm -rf "${LOCK_PLUGIN_KEPT:?}"
-  lock_screen_check
+  if lock_answers aerial "$old"; then
+    notify-send -u critical "Aerial" "Its updated lock screen didn't start, so the previous one is back. Run omarchy restart shell, then install again." 2>/dev/null
+    return 1
+  fi
+  # Even that doesn't answer now, so stock takes over, or the user hears about it.
+  if lock_screen_use omarchy >/dev/null 2>&1; then
+    notify-send -u critical "Aerial" "Its updated lock screen didn't start, so Omarchy's is active instead." 2>/dev/null
+  else
+    notify-send -u critical "Aerial" "No lock screen is answering. Run: aerial lock-screen recover" 2>/dev/null
+  fi
+  return 1
 }
 
 lock_plugin_known() {
@@ -626,7 +659,11 @@ lock_plugin_known() {
 lock_answers() {
   local wanted
   case $1 in
-  aerial) wanted='.aerial == true' ;;
+  aerial)
+    wanted='.aerial == true'
+    # Given a copy's id, only that copy counts.
+    [[ ${2:-} =~ ^[0-9a-f]+$ ]] && wanted+=" and .copy == \"$2\""
+    ;;
   explorer) wanted='.design != null' ;;
   *) wanted='(.aerial != true) and (.design == null)' ;;
   esac
@@ -696,8 +733,8 @@ lock_screen_use() {
     [[ -f ${AERIAL_QT_QML_DIR:-/usr/lib/qt6/qml}/QtMultimedia/qmldir ]] ||
       { lock_screen_fail "playing clips needs the qt6-multimedia package"; return 1; }
     install_lock_plugin || { lock_screen_fail "couldn't install the lock screen"; return 1; }
-    # Aerial's isn't the active lock here, so the old copy isn't needed to fall back on.
-    rm -rf "${LOCK_PLUGIN_KEPT:?}"
+    # Aerial's isn't the active lock here, so nothing depends on the old copy.
+    settle_lock_plugin "$previous"
     # A new copy makes the shell reload every plugin shortly after. Going on before
     # that finishes would test the old copy, and then the reload would load the new one.
     [[ -n $LOCK_PLUGIN_WRITTEN ]] && sleep 1
@@ -724,7 +761,9 @@ lock_screen_use() {
 
   lock_screen_enable "$target"
 
-  if lock_answers "$target" && [[ $(lock_screen_current) == "$target" ]]; then
+  # Aerial's has to be the copy just put in place, not one the shell compiled earlier.
+  if lock_answers "$target" "$([[ $target == aerial ]] && lock_copy_id "$PLUGINS_DIR/$LOCK_PLUGIN_ID")" &&
+    [[ $(lock_screen_current) == "$target" ]]; then
     # Explorer, as chosen in the window, loops one of the clips. A design that can't
     # show video just ignores it, and having no clips leaves Explorer's own video.
     [[ $target == explorer ]] && lock_on >/dev/null 2>&1

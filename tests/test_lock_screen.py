@@ -6,6 +6,7 @@ from shell.json, which is where its settings live. Nothing here touches the real
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -72,9 +73,12 @@ if [[ $1 == lock ]]; then
         jq -e --arg id "$LOCK_ID" 'any(.plugins[]?; .id == $id)' "$config" >/dev/null && exit 1
       # With FAKE_WRONG, the stock lock still holds the command whatever is enabled.
       [[ -n ${FAKE_WRONG:-} ]] && { echo '{"passwordPam": true}'; exit 0; }
-      jq -c --arg aerial "$LOCK_ID" --arg explorer "$EXPLORER_ID" '
+      # Aerial's reports the id stamped into its copy, as the real one does.
+      copy=$(sed -n -E 's/^[[:space:]]*readonly property string copyId: "([0-9a-f]*)"$/\1/p' "$HOME/.config/omarchy/plugins/$LOCK_ID/Service.qml" 2>/dev/null)
+      [[ -n ${FAKE_STALE_COPY:-} ]] && copy=stale
+      jq -c --arg aerial "$LOCK_ID" --arg explorer "$EXPLORER_ID" --arg copy "$copy" '
         def on($id): any(.plugins[]?; .id == $id);
-        if on($aerial) then {passwordPam: true, aerial: true}
+        if on($aerial) then {passwordPam: true, aerial: true, copy: $copy}
         elif on($explorer) then {passwordPam: true, design: "x"}
         else {passwordPam: true} end' "$config"
       ;;
@@ -464,6 +468,33 @@ class LockScreenTests(unittest.TestCase):
         self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists(), "the working copy is back")
         self.assertEqual(self.current(), "aerial")
         self.assertFalse((self.plugins / f".{LOCK_ID}.kept").exists())
+
+    def test_an_update_with_the_shell_not_answering_changes_nothing(self):
+        self.use("aerial")
+        (self.plugins / LOCK_ID / "GOOD").write_text("")
+        self.aerial("install", FAKE_DOWN="1")
+        self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists())
+        self.assertFalse((self.plugins / f".{LOCK_ID}.kept").exists())
+
+    def test_an_update_the_shell_stops_answering_during_is_rolled_back(self):
+        # The shell answers which lock is active, then never confirms the new copy.
+        self.use("aerial")
+        (self.plugins / LOCK_ID / "GOOD").write_text("")
+        self.aerial("install", FAKE_STALE_COPY="1")
+        self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists(), "the working copy is back")
+        self.assertFalse((self.plugins / f".{LOCK_ID}.kept").exists())
+        self.assertIn("notify -u critical", (self.fake / "calls").read_text())
+
+    def test_an_update_cut_short_gets_the_working_copy_back(self):
+        self.use("aerial")
+        good = self.plugins / f".{LOCK_ID}.kept"
+        shutil.copytree(self.plugins / LOCK_ID, good)
+        (good / "GOOD").write_text("")
+        (self.plugins / LOCK_ID / "Service.qml").write_text("broken")
+        self.assertEqual(self.aerial("install", FAKE_NEEDS_GOOD="1").returncode, 0)
+        self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists())
+        self.assertFalse(good.exists())
+        self.assertEqual(self.current(), "aerial")
 
     def test_an_update_that_starts_replaces_the_copy(self):
         self.use("aerial")

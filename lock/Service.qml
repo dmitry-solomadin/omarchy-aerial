@@ -14,6 +14,8 @@ Item {
   property string omarchyPath: ""
 
   readonly property string home: Quickshell.env("HOME")
+  // Stamped into each installed copy by bin/aerial, so a check knows which copy answers.
+  readonly property string copyId: ""
   readonly property string stateHome: home + "/.local/state"
   readonly property string userName: Quickshell.env("USER") || Quickshell.env("LOGNAME")
   readonly property string currentBackgroundLink: stateHome + "/omarchy/current/background"
@@ -941,6 +943,7 @@ Item {
     function status(): string {
       return JSON.stringify({
         aerial: true,
+        copy: root.copyId,
         locked: root.currentlyLocked(),
         requested: root.lockRequested,
         pending: root.pendingSessionLock,
