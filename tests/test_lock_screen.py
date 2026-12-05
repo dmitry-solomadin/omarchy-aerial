@@ -242,28 +242,14 @@ class LockScreenTests(unittest.TestCase):
         self.assertEqual(self.aerial("install", **standard).returncode, 0)
         self.assertEqual(json.loads(self.aerial("status", "--json", **standard).stdout), {"installed": True})
 
-    def test_setup_leaves_the_plugins_folder_alone_until_the_window_closes(self):
-        # Writing there reloads every plugin, the window included.
+    def test_setup_switches_the_lock_straight_away_and_asks_the_window_back(self):
         standard = self.standard_data()
         result = self.aerial("setup", **standard)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(self.aerial("status", "--json", **standard).stdout), {"installed": True})
         self.assertIn("Installed: yes", (self.home / "state/aerial/setup.log").read_text())
-        self.assertFalse((self.plugins / LOCK_ID).exists())
-        self.assertEqual(self.current(), "aerial", "the window shows the lock it's getting")
-        self.assertEqual(self.aerial("lock-screen", "finish-setup", **standard).returncode, 0)
-        self.assertTrue((self.plugins / LOCK_ID).is_dir())
         self.assertEqual(self.current(), "aerial")
-        self.assertEqual(self.explorer_entry(), None)
-        self.assertFalse((self.home / "state/aerial/lock-setup-pending").exists())
-
-    def test_a_choice_made_before_the_window_closes_is_kept(self):
-        standard = self.standard_data()
-        self.aerial("setup", **standard)
-        self.assertEqual(self.aerial("lock-screen", "off").returncode, 0)
-        self.aerial("lock-screen", "finish-setup", **standard)
-        self.assertEqual(self.current(), "explorer")
-        self.assertFalse((self.plugins / LOCK_ID).exists())
+        self.assertTrue((self.home / "state/aerial/reopen-window").exists())
 
     def test_installing_makes_aerial_the_lock(self):
         self.write_config({"plugins": [], "disabledPlugins": []})
@@ -460,49 +446,47 @@ class LockScreenTests(unittest.TestCase):
         self.assertEqual(self.aerial("uninstall", **standard).returncode, 0)
         self.assertFalse(link.is_symlink())
 
-    def test_an_update_that_does_not_start_puts_the_working_copy_back(self):
+    def outdated_aerial(self):
+        """Aerial's lock active, with a copy that differs from this version's."""
         self.use("aerial")
         (self.plugins / LOCK_ID / "GOOD").write_text("")
+        (self.fake / "calls").write_text("")
+
+    def test_an_update_hands_over_and_back_so_the_lock_in_use_is_never_rewritten(self):
+        self.outdated_aerial()
+        self.assertEqual(self.aerial("install").returncode, 0)
+        self.assertFalse((self.plugins / LOCK_ID / "GOOD").exists(), "updated")
+        self.assertEqual(self.current(), "aerial")
+        calls = (self.fake / "calls").read_text()
+        self.assertLess(calls.index(f"omarchy plugin disable {LOCK_ID}"), calls.index(f"omarchy plugin enable {LOCK_ID}"))
+        self.assertEqual(self.explorer_entry(), None)
+
+    def test_an_update_that_does_not_start_leaves_the_lock_before_it(self):
+        self.outdated_aerial()
         result = self.aerial("install", FAKE_NEEDS_GOOD="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists(), "the working copy is back")
-        self.assertEqual(self.current(), "aerial")
-        self.assertFalse((self.plugins / f".{LOCK_ID}.kept").exists())
+        self.assertEqual(self.current(), "explorer")
+        self.assertEqual(self.explorer_entry(), self.settings)
+        self.assertIn("didn't start", result.stdout)
+
+    def test_an_older_copy_still_running_does_not_count_as_the_update(self):
+        self.outdated_aerial()
+        self.aerial("install", FAKE_STALE_COPY="1")
+        self.assertEqual(self.current(), "explorer")
 
     def test_an_update_with_the_shell_not_answering_changes_nothing(self):
-        self.use("aerial")
-        (self.plugins / LOCK_ID / "GOOD").write_text("")
+        self.outdated_aerial()
         self.aerial("install", FAKE_DOWN="1")
         self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists())
-        self.assertFalse((self.plugins / f".{LOCK_ID}.kept").exists())
-
-    def test_an_update_the_shell_stops_answering_during_is_rolled_back(self):
-        # The shell answers which lock is active, then never confirms the new copy.
-        self.use("aerial")
-        (self.plugins / LOCK_ID / "GOOD").write_text("")
-        self.aerial("install", FAKE_STALE_COPY="1")
-        self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists(), "the working copy is back")
-        self.assertFalse((self.plugins / f".{LOCK_ID}.kept").exists())
-        self.assertIn("notify -u critical", (self.fake / "calls").read_text())
-
-    def test_an_update_cut_short_gets_the_working_copy_back(self):
-        self.use("aerial")
-        good = self.plugins / f".{LOCK_ID}.kept"
-        shutil.copytree(self.plugins / LOCK_ID, good)
-        (good / "GOOD").write_text("")
-        (self.plugins / LOCK_ID / "Service.qml").write_text("broken")
-        self.assertEqual(self.aerial("install", FAKE_NEEDS_GOOD="1").returncode, 0)
-        self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists())
-        self.assertFalse(good.exists())
         self.assertEqual(self.current(), "aerial")
 
-    def test_an_update_that_starts_replaces_the_copy(self):
+    def test_an_update_while_aerial_is_not_in_use_just_replaces_it(self):
         self.use("aerial")
+        self.use("explorer")
         (self.plugins / LOCK_ID / "GOOD").write_text("")
         self.assertEqual(self.aerial("install").returncode, 0)
         self.assertFalse((self.plugins / LOCK_ID / "GOOD").exists())
-        self.assertEqual(self.current(), "aerial")
-        self.assertFalse((self.plugins / f".{LOCK_ID}.kept").exists())
+        self.assertEqual(self.current(), "explorer")
 
     def test_explorer_settings_are_still_kept_after_a_failed_switch(self):
         self.use("aerial", FAKE_BROKEN=LOCK_ID)

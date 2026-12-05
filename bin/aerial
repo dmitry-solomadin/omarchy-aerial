@@ -283,15 +283,8 @@ captions=yes
 font=Adwaita Sans
 SETTINGS
 
-  # Last, as Aerial's lock reads the command and settings above. From the window's Set
-  # up button it waits until the window closes, as it reloads every plugin, the window
-  # included.
-  if [[ -n ${AERIAL_LOCK_LATER:-} ]]; then
-    mkdir -p "$STATE"
-    : >"$STATE/lock-setup-pending"
-  else
-    install_lock_screen
-  fi
+  # Last, as Aerial's lock reads the command and settings above.
+  install_lock_screen
 
   cmd_status
 }
@@ -301,15 +294,29 @@ SETTINGS
 # so then it's left for later.
 install_lock_screen() {
   session_unlocked || return 0
-  rm -f "$STATE/lock-setup-pending"
-  local fresh="" active
+  local fresh="" active before
   [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]] || fresh=1
-  # Which lock is active decides how a new copy is checked, so it's known before any
-  # file changes, and nothing changes without knowing.
   active=$(lock_screen_current 2>/dev/null) || { echo "Lock:      not updated, as the shell didn't answer"; return 0; }
-  # After a rollback, trying Aerial's again would only repeat the update.
-  if install_lock_plugin && ! settle_lock_plugin "$active"; then
-    return 0
+  if lock_plugin_outdated; then
+    if [[ $active == aerial ]]; then
+      # The files of the lock in use are never replaced. It hands over to the lock
+      # before it, is updated while nothing depends on it, and takes over again, each
+      # switch checked to answer, so a failure anywhere leaves a working lock.
+      before=$(cat "$STATE/lock-before-aerial" 2>/dev/null)
+      [[ $before == explorer ]] || before=omarchy
+      if lock_screen_use "$before" >/dev/null || lock_screen_use omarchy >/dev/null; then
+        if lock_screen_use aerial >/dev/null; then
+          echo "Lock:      Aerial's, updated"
+        else
+          echo "Lock:      the update didn't start, so the lock before it is active"
+        fi
+      else
+        echo "Lock:      not updated, as it couldn't hand over to another lock first"
+      fi
+      return 0
+    fi
+    # Not the lock in use, so nothing depends on these files.
+    install_lock_plugin
   fi
   default_lock_screen "$fresh"
   # Explorer chosen in the window plays a clip.
@@ -326,7 +333,7 @@ cmd_uninstall() {
     [[ $before == explorer ]] || before=omarchy
     lock_screen_use "$before" >/dev/null 2>&1 || lock_screen_use omarchy || return 1
   fi
-  rm -f "$STATE/lock-before-aerial" "$STATE/lock-aerial-off" "$STATE/lock-setup-pending"
+  rm -f "$STATE/lock-before-aerial" "$STATE/lock-aerial-off"
   lock_enabled && lock_off
   rm -rf "${PLUGINS_DIR:?}/${LOCK_PLUGIN_ID:?}"
   remove_profile_lines
@@ -546,8 +553,6 @@ lock_screen_status() {
   jq -e --arg id "$EXPLORER_PLUGIN_ID" 'any(.[]; .id == $id)' <<<"$list" >/dev/null 2>&1 && explorer=true
   [[ -f ${AERIAL_QT_QML_DIR:-/usr/lib/qt6/qml}/QtMultimedia/qmldir ]] && multimedia=true
   [[ -e $STATE/lock-aerial-off ]] && off=true
-  # Set up from the window and waiting for it to close: show the lock it's getting.
-  [[ -e $STATE/lock-setup-pending && $multimedia == true && ($current == omarchy || $current == explorer) ]] && current=aerial
   jq -cn --arg current "$current" --argjson explorer "$explorer" --argjson multimedia "$multimedia" --argjson off "$off" \
     '{current: $current, explorerInstalled: $explorer, multimedia: $multimedia, off: $off}'
 }
@@ -581,73 +586,40 @@ restore_plugin_entry() {
 }
 
 LOCK_PLUGIN_WRITTEN=""
-LOCK_PLUGIN_KEPT="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.kept"
+LOCK_PLUGIN_STAGED="$STATE/lock-staged"
 
 # Each copy of the lock carries an id of its contents, which its status reports, so a
-# check can tell the new copy answering from the old one still running.
+# check can tell the copy just put in place from an older one still running.
 lock_copy_id() {
   sed -n -E 's/^[[:space:]]*readonly property string copyId: "([0-9a-f]*)"$/\1/p' "$1/Service.qml" 2>/dev/null | head -n 1
 }
 
-# Puts the current copy of the lock in place. An existing copy is swapped out in one
-# step, so the plugins folder always holds one, and kept aside until settle_lock_plugin
-# knows the new one works.
-install_lock_plugin() {
-  local fresh="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.new" staged="$STATE/lock-staged" id
-  # An update that was cut short left the copy that worked aside, so that goes back first.
-  if [[ -d $LOCK_PLUGIN_KEPT ]]; then
-    if [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]]; then
-      mv --exchange --no-target-directory "$LOCK_PLUGIN_KEPT" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || return 1
-      rm -rf "${LOCK_PLUGIN_KEPT:?}"
-    else
-      mv --no-target-directory "$LOCK_PLUGIN_KEPT" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || return 1
-    fi
-  fi
-  # Staged outside the plugins folder, as writing there reloads the shell's plugins.
+# Builds this version's copy of the lock outside the plugins folder, as writing there
+# reloads the shell's plugins, and says whether the installed one differs from it.
+lock_plugin_outdated() {
+  local staged=$LOCK_PLUGIN_STAGED id
   mkdir -p "$STATE"
   rm -rf "${staged:?}"
   cp -rL "$ROOT/lock" "$staged" && mv "$staged/plugin.json" "$staged/manifest.json" || return 1
   id=$(cd "$staged" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
   sed -i -E "s/^([[:space:]]*readonly property string copyId: )\"\"\$/\1\"$id\"/" "$staged/Service.qml"
   [[ $(lock_copy_id "$staged") == "$id" ]] || return 1
-  diff -rq "$staged" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" >/dev/null 2>&1 && { rm -rf "${staged:?}"; return 0; }
-  mkdir -p "$PLUGINS_DIR"
-  rm -rf "${fresh:?}"
-  mv "$staged" "$fresh" 2>/dev/null || { cp -r "$staged" "$fresh" && rm -rf "${staged:?}"; } || return 1
-  if [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]]; then
-    mv --exchange --no-target-directory "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || { rm -rf "${fresh:?}"; return 1; }
-    mv --no-target-directory "$fresh" "$LOCK_PLUGIN_KEPT" || return 1
-  else
-    mv --no-target-directory "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || { rm -rf "${fresh:?}"; return 1; }
-  fi
-  LOCK_PLUGIN_WRITTEN=1
+  ! diff -rq "$staged" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" >/dev/null 2>&1
 }
 
-# After install_lock_plugin, given the lock that was active before it. The copy kept
-# aside goes only once the new one is known to work, or nothing depends on it.
-settle_lock_plugin() {
-  local active=$1 old
-  [[ -d $LOCK_PLUGIN_KEPT ]] || return 0
-  if [[ $active != aerial ]] || lock_answers aerial "$(lock_copy_id "$PLUGINS_DIR/$LOCK_PLUGIN_ID")"; then
-    rm -rf "${LOCK_PLUGIN_KEPT:?}"
-    return 0
-  fi
-  # The new copy isn't the one answering, which includes the shell not answering at
-  # all, so the copy that worked goes back in one swap.
-  old=$(lock_copy_id "$LOCK_PLUGIN_KEPT")
-  mv --exchange --no-target-directory "$LOCK_PLUGIN_KEPT" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || return 1
-  rm -rf "${LOCK_PLUGIN_KEPT:?}"
-  if lock_answers aerial "$old"; then
-    notify-send -u critical "Aerial" "Its updated lock screen didn't start, so the previous one is back. Run omarchy restart shell, then install again." 2>/dev/null
-    return 1
-  fi
-  # Even that doesn't answer now, so stock takes over, or the user hears about it.
-  if lock_screen_use omarchy >/dev/null 2>&1; then
-    notify-send -u critical "Aerial" "Its updated lock screen didn't start, so Omarchy's is active instead." 2>/dev/null
-  else
-    notify-send -u critical "Aerial" "No lock screen is answering. Run: aerial lock-screen recover" 2>/dev/null
-  fi
-  return 1
+# Puts this version's copy of the lock in place. Only ever while it isn't the lock in
+# use: install_lock_screen hands over first, and lock_screen_use only installs it on
+# the way to switching to it.
+install_lock_plugin() {
+  local fresh="$PLUGINS_DIR/.$LOCK_PLUGIN_ID.new"
+  [[ $(lock_screen_current 2>/dev/null) != aerial ]] || return 1
+  lock_plugin_outdated || { rm -rf "${LOCK_PLUGIN_STAGED:?}"; return 0; }
+  mkdir -p "$PLUGINS_DIR"
+  rm -rf "${fresh:?}"
+  mv "$LOCK_PLUGIN_STAGED" "$fresh" 2>/dev/null || { cp -r "$LOCK_PLUGIN_STAGED" "$fresh" && rm -rf "${LOCK_PLUGIN_STAGED:?}"; } || return 1
+  rm -rf "${PLUGINS_DIR:?}/${LOCK_PLUGIN_ID:?}"
+  mv "$fresh" "$PLUGINS_DIR/$LOCK_PLUGIN_ID" || return 1
+  LOCK_PLUGIN_WRITTEN=1
 }
 
 lock_plugin_known() {
@@ -713,7 +685,6 @@ lock_screen_disable() {
 
 lock_screen_use() {
   local target=${1:-} previous id clones
-  rm -f "$STATE/lock-setup-pending"
   case $target in
   omarchy | explorer | aerial) ;;
   *) usage >&2; return 2 ;;
@@ -733,8 +704,6 @@ lock_screen_use() {
     [[ -f ${AERIAL_QT_QML_DIR:-/usr/lib/qt6/qml}/QtMultimedia/qmldir ]] ||
       { lock_screen_fail "playing clips needs the qt6-multimedia package"; return 1; }
     install_lock_plugin || { lock_screen_fail "couldn't install the lock screen"; return 1; }
-    # Aerial's isn't the active lock here, so nothing depends on the old copy.
-    settle_lock_plugin "$previous"
     # A new copy makes the shell reload every plugin shortly after. Going on before
     # that finishes would test the old copy, and then the reload would load the new one.
     [[ -n $LOCK_PLUGIN_WRITTEN ]] && sleep 1
@@ -817,7 +786,6 @@ default_lock_screen() {
 # remembered so installing again doesn't turn it back on.
 lock_screen_off() {
   local before
-  rm -f "$STATE/lock-setup-pending"
   before=$(cat "$STATE/lock-before-aerial" 2>/dev/null)
   [[ $before == explorer ]] || before=omarchy
   if [[ $(lock_screen_current) == aerial ]]; then
@@ -892,11 +860,6 @@ cmd_lock_screen() {
     ;;
   check) lock_screen_check ;;
   # Run by the plugin when its window closes or the shell starts, after Set up.
-  finish-setup)
-    [[ -e $STATE/lock-setup-pending ]] || exit 0
-    trap '' PIPE HUP TERM
-    install_lock_screen >>"$STATE/setup.log" 2>&1
-    ;;
   recover) lock_screen_recover ;;
   playlist) exec python3 -I "$ROOT/lib/aerial-fetch.py" --playlist --clock-format "$(hour_format)" ;;
   *) usage >&2; exit 2 ;;
@@ -923,11 +886,16 @@ start) shift; cmd_start "$@" ;;
 play) shift; cmd_play "$@" ;;
 fetch) shift; exec python3 -I "$ROOT/lib/aerial-fetch.py" "$@" ;;
 install) cmd_install ;;
-# The window's Set up button: everything but the lock screen, which is installed once
-# the window closes (lock-screen finish-setup), so the window stays open meanwhile.
+# The window's Set up button. Putting the lock in place reloads every plugin, the
+# window included, so this runs apart from the window, which reopens after the reload.
 setup)
   mkdir -p "$STATE"
-  AERIAL_LOCK_LATER=1 cmd_install >"$STATE/setup.log" 2>&1
+  : >"$STATE/reopen-window"
+  setsid -w "$ROOT/bin/aerial" setup-apart
+  ;;
+setup-apart)
+  trap '' PIPE HUP TERM
+  cmd_install >"$STATE/setup.log" 2>&1
   ;;
 uninstall) cmd_uninstall ;;
 status) shift; cmd_status "$@" ;;

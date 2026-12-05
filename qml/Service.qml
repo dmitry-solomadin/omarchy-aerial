@@ -37,17 +37,15 @@ Item {
         running: true
         onTriggered: Quickshell.execDetached([decodeURIComponent(Qt.resolvedUrl("../bin/aerial").toString().replace("file://", "")), "lock-screen", "check"])
     }
-    // Aerial's lock screen, after Set up, goes in once nothing of Aerial's is on
-    // screen, as putting it in place reloads every plugin. Detached, as it reloads
-    // this one too.
-    function finishSetup() {
-        Quickshell.execDetached([decodeURIComponent(Qt.resolvedUrl("../bin/aerial").toString().replace("file://", "")), "lock-screen", "finish-setup"])
+    // Set up reloads every plugin as it puts the lock screen in place, which closes the
+    // window, so it comes back by itself. Only a recent request counts.
+    Process {
+        id: reopenCheck
+        running: true
+        command: ["bash", "-c", 'f="${XDG_STATE_HOME:-$HOME/.local/state}/aerial/reopen-window"; '
+            + '[[ -f $f ]] || exit 1; age=$(( $(date +%s) - $(stat -c %Y "$f") )); rm -f "$f"; (( age < 120 ))']
+        onExited: code => { if (code === 0) root.open() }
     }
-    Connections {
-        target: window
-        function onVisibleChanged() { if (!window.visible) root.finishSetup() }
-    }
-    Component.onCompleted: finishSetup()
     function open() {
         if (window.visible) {
             for (const toplevel of ToplevelManager.toplevels.values)
