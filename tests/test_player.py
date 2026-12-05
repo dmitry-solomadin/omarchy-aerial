@@ -97,6 +97,14 @@ class PlayerTests(unittest.TestCase):
     def test_a_kept_clip_that_is_missing_falls_back_to_cycling(self):
         self.assertEqual(self.play("mode=one\nclip=gone-9.mov\n")["count"], 3)
 
+    def test_a_kept_clip_outside_the_videos_folder_is_never_played(self):
+        outside = self.data / "outside.mov"
+        outside.write_bytes((self.data / "videos/sea-1.mov").read_bytes())
+        for clip in (str(outside), "../outside.mov"):
+            played = self.play(f"mode=one\nclip={clip}\n")
+            self.assertEqual(played["count"], 3, clip)
+            self.assertIn(played["file"], self.clips, clip)
+
     def test_a_preview_overrides_the_settings_file(self):
         played = self.play("mode=cycle\n", ",aerial-mode=one,aerial-clip=sea-1.mov")
         self.assertEqual((played["file"], played["count"]), ("sea-1.mov", 1))

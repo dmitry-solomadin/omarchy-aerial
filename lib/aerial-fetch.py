@@ -12,9 +12,11 @@ import random
 import re
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -27,6 +29,14 @@ URL_KEYS = ("url-4K-SDR-240FPS", "url-4K-SDR")
 USER_AGENT = "aerial-screensaver/0.1"
 CHUNK = 1024 * 1024
 PROGRESS_INTERVAL = 0.25
+# The most each read may bring. Apple's are well under these.
+MAX_CONFIG = 1024 * 1024
+MAX_RESOURCES = 64 * 1024 * 1024
+MAX_PREVIEW = 8 * 1024 * 1024
+MAX_CLIP = 16 * 1000**3
+# A transfer slower than this for a whole minute has stalled, and gives up its slot.
+STALL_WINDOW = 60
+STALL_BYTES = 64 * 1024
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "aerial"
@@ -61,17 +71,68 @@ def emit(event, **fields):
         print(json.dumps({"event": event, **fields}), flush=True)
 
 
+def apple_url(url):
+    parts = urllib.parse.urlsplit(str(url))
+    return parts.scheme == "https" and (parts.hostname or "").endswith(".apple.com")
+
+
+class AppleRedirects(urllib.request.HTTPRedirectHandler):
+    """Holds every redirect to the same rule as the first request."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not apple_url(newurl):
+            raise ValueError(f"refusing redirect to non-Apple URL: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def request(url, method="GET", headers=None, timeout=60):
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme != "https" or not parts.hostname.endswith(".apple.com"):
+    if not apple_url(url):
         raise ValueError(f"refusing non-Apple URL: {url}")
+    host = urllib.parse.urlsplit(url).hostname
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls_context(host)), AppleRedirects)
     req = urllib.request.Request(url, method=method, headers={"User-Agent": USER_AGENT, **(headers or {})})
-    return urllib.request.urlopen(req, timeout=timeout, context=tls_context(parts.hostname))
+    return opener.open(req, timeout=timeout)
 
 
-def fetch_bytes(url):
+def body(response, limit):
+    """The response in pieces, stopped when it grows past limit or stalls.
+
+    A connection that goes quiet times out on its own, and this catches one that
+    keeps it open with a trickle."""
+    length = response.headers.get("Content-Length")
+    if length and length.isdigit() and int(length) > limit:
+        raise IOError(f"the server offered {length} bytes, more than the {limit} expected")
+    total = 0
+    window_start, window_bytes = time.monotonic(), 0
+    while chunk := response.read1(CHUNK):
+        total += len(chunk)
+        if total > limit:
+            raise IOError(f"the server sent more than the {limit} bytes expected")
+        window_bytes += len(chunk)
+        now = time.monotonic()
+        if now - window_start >= STALL_WINDOW:
+            if window_bytes < STALL_BYTES:
+                raise IOError("the transfer stalled")
+            window_start, window_bytes = now, 0
+        yield chunk
+
+
+def fetch_bytes(url, limit):
     with request(url) as response:
-        return response.read()
+        return b"".join(body(response, limit))
+
+
+def write_new(target, data):
+    """Replace target with data through a temporary file of its own, which is never a
+    link left at a predictable name."""
+    descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(data)
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
 def language():
@@ -81,8 +142,8 @@ def language():
 
 def load_manifest():
     """Read the manifest and caption strings straight from the tar, without unpacking it."""
-    resources_url = plistlib.loads(fetch_bytes(CONFIG_URL))["resources-url"]
-    tar = tarfile.open(fileobj=io.BytesIO(fetch_bytes(resources_url)))
+    resources_url = plistlib.loads(fetch_bytes(CONFIG_URL, MAX_CONFIG))["resources-url"]
+    tar = tarfile.open(fileobj=io.BytesIO(fetch_bytes(resources_url, MAX_RESOURCES)))
     members = {member.name.removeprefix("./"): member for member in tar.getmembers() if member.isfile()}
 
     entries = json.load(tar.extractfile(members["entries.json"]))
@@ -133,9 +194,7 @@ def refresh_catalog():
             clip["size"] = size
 
     DATA.mkdir(parents=True, exist_ok=True)
-    temporary = CATALOG.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"clips": clips}, indent=1, ensure_ascii=False))
-    temporary.replace(CATALOG)
+    write_new(CATALOG, json.dumps({"clips": clips}, indent=1, ensure_ascii=False).encode())
     return clips
 
 
@@ -178,9 +237,18 @@ def choose(clips, budget):
 def download(filename, clip, on_progress=None):
     target = VIDEOS / filename
     partial = target.with_name(filename + ".part")
-    size = clip["size"]
+    size = int(clip["size"])
+    if not 0 < size <= MAX_CLIP:
+        raise IOError(f"the catalogue gives it an unlikely size, {size} bytes")
 
-    with open(partial, "ab") as output:
+    # Never through a link: a partial download is always a file of its own here.
+    try:
+        descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    except OSError as error:
+        raise IOError(f"can't write {partial.name}: {error.strerror}") from None
+    with os.fdopen(descriptor, "ab") as output:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise IOError(f"{partial.name} isn't a regular file")
         # The command line and the settings app can both ask for the same clip,
         # and two writers would mangle the file.
         try:
@@ -188,10 +256,12 @@ def download(filename, clip, on_progress=None):
         except OSError:
             raise IOError("it is already being downloaded") from None
 
-        have = output.tell()
+        have = os.fstat(descriptor).st_size
         if have > size:
             output.truncate(0)
             have = 0
+        if size - have > shutil.disk_usage(VIDEOS).free:
+            raise IOError("there isn't enough free space")
 
         if have < size:
             headers = {"Range": f"bytes={have}-"} if have else {}
@@ -201,7 +271,8 @@ def download(filename, clip, on_progress=None):
                     output.truncate(0)
                     have = 0
                 last_report = 0
-                while chunk := response.read(CHUNK):
+                # Never more than the clip's size, checked as it arrives.
+                for chunk in body(response, size - have):
                     output.write(chunk)
                     have += len(chunk)
                     now = time.monotonic()
@@ -210,8 +281,8 @@ def download(filename, clip, on_progress=None):
                         on_progress(have, size)
             output.flush()
 
-        if partial.stat().st_size != size:
-            raise IOError(f"got {partial.stat().st_size} bytes, expected {size}")
+        if os.fstat(descriptor).st_size != size:
+            raise IOError(f"got {os.fstat(descriptor).st_size} bytes, expected {size}")
         partial.rename(target)
     return filename
 
@@ -220,9 +291,7 @@ def fetch_preview(name, clip):
     target = THUMBNAILS / (name + ".png")
     if target.exists() or not clip.get("preview"):
         return
-    temporary = target.with_name(target.name + ".tmp")
-    temporary.write_bytes(fetch_bytes(clip["preview"]))
-    temporary.replace(target)
+    write_new(target, fetch_bytes(clip["preview"], MAX_PREVIEW))
 
 
 def extract_frame(name):
@@ -231,13 +300,19 @@ def extract_frame(name):
     target = THUMBNAILS / (name + ".jpg")
     if target.exists() or not video.exists():
         return
-    temporary = target.with_name(name + ".tmp.jpg")
-    subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-skip_frame", "nokey", "-ss", "12", "-i", str(video),
-         "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4", "-y", str(temporary)],
-        check=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    temporary.replace(target)
+    # A new file of its own for ffmpeg to write over, never a link at a known name.
+    descriptor, temporary = tempfile.mkstemp(dir=THUMBNAILS, prefix=f".{name}.", suffix=".jpg")
+    os.close(descriptor)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-skip_frame", "nokey", "-ss", "12", "-i", str(video),
+             "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4", "-y", str(temporary)],
+            check=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
 def fetch_thumbnails(clips, names):
@@ -289,7 +364,7 @@ def report_library():
     VIDEOS.mkdir(parents=True, exist_ok=True)
     clips = {entry.name: entry.stat().st_size for entry in os.scandir(VIDEOS)
              if entry.is_file() and CATALOG_NAME.fullmatch(entry.name)}
-    thumbnails = sorted(entry.name for entry in os.scandir(THUMBNAILS)) if THUMBNAILS.exists() else []
+    thumbnails = sorted(entry.name for entry in os.scandir(THUMBNAILS) if not entry.name.startswith(".")) if THUMBNAILS.exists() else []
     catalog_age = time.time() - CATALOG.stat().st_mtime if CATALOG.exists() else None
     print(json.dumps({
         "clips": clips,

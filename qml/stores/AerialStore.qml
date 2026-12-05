@@ -109,7 +109,11 @@ QtObject {
         configFile.setText(Library.mergeConfig(configFile.text(), values))
     }
     function showError(text) { message = text; messageIsError = true }
-    function setCycleCategory(category) { cycleCategory = category; save({categories: category}) }
+    function setCycleCategory(category) {
+        if (!Library.validCategory(category)) return
+        cycleCategory = category
+        save({categories: category})
+    }
     function setClockOn(on) { clockOn = on; save({clock: on ? "on" : "off"}) }
     function setCaptions(value) { captions = value; save({captions: value ? "yes" : "no"}) }
     function cycle() { mode = "cycle"; save({mode: "cycle"}); lockSync.restart() }

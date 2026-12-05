@@ -23,6 +23,12 @@ const tests = {
         assert.deepStrictEqual(plain(clips.map(clip => clip.name)), ["city-2.mov", "sea-1.mov"])
         for (const bad of ["../x.mov", "a/b.mov", ".mov", "x.mov.part", "x.mp4", ""]) assert.strictEqual(lib.validName(bad), false, bad)
     },
+    "a setting can't write other settings"() {
+        const written = lib.mergeConfig("mode=cycle\n", {categories: "Space\nclip=/etc/passwd", mode: "one"})
+        assert.strictEqual(written, "mode=one\n")
+        for (const bad of ["Space\n", "../x", "a/b", "x".repeat(41)]) assert.strictEqual(lib.validCategory(bad), false, bad)
+        for (const good of ["", "Space", "Landscapes"]) assert.strictEqual(lib.validCategory(good), true, good)
+    },
     "broken catalogues give no clips"() {
         for (const bad of ["", "not json", "null", "[]", "{\"clips\": 3}"]) assert.strictEqual(lib.parseCatalog(bad).length, 0, bad)
     },

@@ -225,6 +225,24 @@ LUA
   validate_bindings
 }
 
+COMMAND_LINK="$HOME/.local/bin/aerial"
+
+# The link is Aerial's when it leads to this command.
+own_command_link() {
+  [[ -L $COMMAND_LINK && $(readlink -f "$COMMAND_LINK") == "$(readlink -f "$ROOT/bin/aerial")" ]]
+}
+
+# Puts aerial on the PATH, unless something else already has the name. A link that
+# leads nowhere is replaced too, as an earlier Aerial in another folder leaves one.
+link_command() {
+  own_command_link && return 0
+  if [[ -e $COMMAND_LINK || (-L $COMMAND_LINK && $(readlink "$COMMAND_LINK") != */bin/aerial) ]]; then
+    echo "Command:   $COMMAND_LINK is something else's, so it's left alone"
+    return 0
+  fi
+  ln -sfn "$ROOT/bin/aerial" "$COMMAND_LINK"
+}
+
 cmd_install() {
   write_shim
 
@@ -241,7 +259,7 @@ PROFILE
   mkdir -p "$HOME/.local/bin"
   # The clock used to be chosen here, and now only turns on and off.
   [[ -f $CONFIG ]] && sed -i -E 's/^clock=(12h|24h)$/clock=on/; s/^# 12h, 24h or off$/# on or off. 12 or 24 hours follows the system./' "$CONFIG"
-  ln -sf "$ROOT/bin/aerial" "$HOME/.local/bin/aerial"
+  link_command
   [[ -f $CONFIG ]] || cat >"$CONFIG" <<'SETTINGS'
 # Settings for the aerial screensaver. Read each time it starts, and edited by
 # the Aerial window, which keeps these comments.
@@ -279,7 +297,7 @@ SETTINGS
 # Writing to the plugins folder reloads plugins, which isn't safe under a live lock,
 # so then it's left for later.
 install_lock_screen() {
-  [[ $(timeout 3 omarchy-shell lock isLocked 2>/dev/null) != true ]] || return 0
+  session_unlocked || return 0
   rm -f "$STATE/lock-setup-pending"
   local fresh=""
   [[ -d $PLUGINS_DIR/$LOCK_PLUGIN_ID ]] || fresh=1
@@ -306,7 +324,7 @@ cmd_uninstall() {
   remove_bindings
   validate_bindings
   rm -rf "${SHIM_DIR:?}"
-  [[ -L $HOME/.local/bin/aerial ]] && rm -f "$HOME/.local/bin/aerial"
+  own_command_link && rm -f "$COMMAND_LINK"
   echo "Back to the stock screensaver, and the shortcut is gone."
   echo "Clips are still in $DATA/videos ($(du -sh "$DATA/videos" 2>/dev/null | cut -f1)). Delete that folder to reclaim the space."
 }
@@ -373,6 +391,11 @@ lock_design_file() {
   return 1
 }
 
+# A clip setting is a file name in the videos folder, never a path that leads out of it.
+plain_name() {
+  [[ -n $1 && $1 != */* && $1 != .* ]]
+}
+
 config_value() {
   [[ -f $CONFIG ]] || return 0
   sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*\$/\\1/p" "$CONFIG" | tail -n 1
@@ -383,13 +406,13 @@ config_value() {
 lock_pick_clip() {
   local kept recent first
   kept=$(config_value clip)
-  if [[ $(config_value mode) == one && -n $kept && -f $DATA/videos/$kept ]]; then
+  if [[ $(config_value mode) == one ]] && plain_name "$kept" && [[ -f $DATA/videos/$kept ]]; then
     printf '%s' "$DATA/videos/$kept"
     return 0
   fi
   if [[ -f $STATE/recent ]]; then
     recent=$(tail -n 1 "$STATE/recent")
-    [[ -n $recent && -f $DATA/videos/$recent ]] && { printf '%s' "$DATA/videos/$recent"; return 0; }
+    plain_name "$recent" && [[ -f $DATA/videos/$recent ]] && { printf '%s' "$DATA/videos/$recent"; return 0; }
   fi
   first=$(find "$DATA/videos" -maxdepth 1 -type f -name '*.mov' 2>/dev/null | sort | head -n 1)
   [[ -n $first ]] && printf '%s' "$first"
@@ -437,7 +460,7 @@ lock_off() {
 # The screensaver moved on to this clip, so the lock follows it.
 lock_follow() {
   local clip=${1:-}
-  [[ -n $clip && $clip != */* && -f $DATA/videos/$clip ]] || return 0
+  plain_name "$clip" && [[ -f $DATA/videos/$clip ]] || return 0
   lock_enabled || return 0
   lock_ipc setVideo "$DATA/videos/$clip" >/dev/null
 }
@@ -449,7 +472,7 @@ lock_sync() {
   lock_enabled || return 0
   current=$(lock_video)
   kept=$(config_value clip)
-  if [[ $(config_value mode) == one && -n $kept && -f $DATA/videos/$kept ]]; then
+  if [[ $(config_value mode) == one ]] && plain_name "$kept" && [[ -f $DATA/videos/$kept ]]; then
     clip="$DATA/videos/$kept"
   elif [[ -f $current ]]; then
     return 0
@@ -578,6 +601,19 @@ lock_answers() {
   return 1
 }
 
+# Whether the session is unlocked, which is the only time plugins can be switched, as
+# reloading them under a live lock can tear it down. The lock answers this, and if no
+# lock answers, the compositor still knows whether one holds the session. Not knowing
+# counts as locked.
+session_unlocked() {
+  local answer code=0
+  answer=$(timeout 3 omarchy-shell lock isLocked 2>/dev/null)
+  [[ $answer == false ]] && return 0
+  [[ $answer == true ]] && return 1
+  timeout 3 omarchy-hyprland-session-locked >/dev/null 2>&1 || code=$?
+  [[ $code == 1 ]]
+}
+
 lock_screen_use() {
   local target=${1:-} previous id clones
   rm -f "$STATE/lock-setup-pending"
@@ -586,12 +622,12 @@ lock_screen_use() {
   *) usage >&2; return 2 ;;
   esac
 
-  # Plugins reloading under a live lock can tear it down.
-  [[ $(timeout 3 omarchy-shell lock isLocked 2>/dev/null) == true ]] &&
-    { lock_screen_fail "the lock screen can't be changed while the session is locked"; return 1; }
+  session_unlocked ||
+    { lock_screen_fail "the lock screen can't be changed while the session is locked, or while that's unclear"; return 1; }
   previous=$(lock_screen_current) || { lock_screen_fail "the shell didn't answer"; return 1; }
   [[ $previous == "$target" ]] && return 0
 
+  # Everything that can be checked is checked before the lock that works is touched.
   if [[ $target == explorer ]] && ! omarchy plugin list --json 2>/dev/null | jq -e --arg id "$EXPLORER_PLUGIN_ID" 'any(.[]; .id == $id)' >/dev/null; then
     lock_screen_fail "Lock Screen Explorer isn't installed"
     return 1
@@ -610,6 +646,7 @@ lock_screen_use() {
         sleep 0.1
       done
     fi
+    lock_plugin_known || { lock_screen_fail "the shell didn't pick up Aerial's lock screen"; return 1; }
     [[ -n $LOCK_PLUGIN_WRITTEN ]] && lock_answers "$previous"
   fi
 
@@ -647,7 +684,12 @@ lock_screen_use() {
     omarchy plugin disable "$LOCK_PLUGIN_ID" >/dev/null 2>&1
   fi
   omarchy plugin enable omarchy.lock >/dev/null 2>&1
-  lock_answers omarchy
+  if ! lock_answers omarchy; then
+    # Said out loud, as locking would otherwise fail without anyone seeing it.
+    notify-send -u critical "Aerial" "No lock screen is answering. Run: aerial lock-screen recover" 2>/dev/null
+    lock_screen_fail "that lock screen didn't start, and neither did Omarchy's. Run aerial lock-screen recover, or omarchy restart shell"
+    return 1
+  fi
   # A running shell keeps the first version of a plugin it compiled, working or not.
   local hint=""
   [[ -n $LOCK_PLUGIN_WRITTEN ]] && hint=". If you just updated Aerial, run omarchy restart shell and try again"
@@ -694,7 +736,10 @@ lock_screen_off() {
 lock_screen_check() {
   [[ $(lock_screen_current 2>/dev/null) == aerial ]] || return 0
   lock_answers aerial && return 0
-  lock_screen_use omarchy >/dev/null || return 1
+  if ! lock_screen_use omarchy >/dev/null; then
+    notify-send -u critical "Aerial" "Its lock screen didn't start. Run: aerial lock-screen recover" 2>/dev/null
+    return 1
+  fi
   notify-send -u critical "Aerial" "Its lock screen didn't start, so Omarchy's is active instead." 2>/dev/null
   return 0
 }

@@ -135,6 +135,17 @@ class LockTests(unittest.TestCase):
         self.assertEqual(self.video(), self.clip("b-2.mov"))
         self.assertTrue(self.status()["enabled"])
 
+    def test_a_kept_clip_outside_the_videos_folder_is_never_shown(self):
+        outside = self.home / "data/aerial/outside.mov"
+        outside.write_bytes(b"x")
+        for kept in (str(outside), "../outside.mov"):
+            self.config.write_text(f"mode=one\nclip={kept}\n")
+            (self.state / "recent").write_text(f"{kept}\n")
+            self.aerial("on")
+            self.assertTrue(self.video().startswith(str(self.videos) + "/"), kept)
+            self.aerial("sync")
+            self.assertTrue(self.video().startswith(str(self.videos) + "/"), kept)
+
     def test_on_while_cycling_uses_what_last_played(self):
         (self.state / "recent").write_text("a-1.mov\nb-2.mov\n")
         self.aerial("on")

@@ -128,7 +128,10 @@ end
 -- a different offset, so they show different clips.
 local function build_playlist()
   if opts.mode == "one" and opts.clip ~= "" then
-    if utils.file_info(utils.join_path(utils.join_path(opts.data, "videos"), opts.clip)) then
+    -- A file name in the videos folder, never a path that leads out of it.
+    local plain = not opts.clip:find("/", 1, true) and opts.clip:sub(1, 1) ~= "."
+    local info = plain and utils.file_info(utils.join_path(utils.join_path(opts.data, "videos"), opts.clip))
+    if info and info.is_file then
       return { opts.clip }
     end
     -- It may have been deleted or still be downloading, and cycling beats a blank screen.

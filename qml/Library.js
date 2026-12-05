@@ -61,9 +61,23 @@ function parseConfig(text) {
     return values
 }
 
+// A setting the window writes is a known key with a value on one line, so it can't
+// add other settings to the file.
+function validSetting(key, value) {
+    return /^[A-Za-z0-9_]+$/.test(key) && !/[\x00-\x1f\x7f]/.test(String(value))
+}
+
+// What can be picked as the one category to cycle through, or "" for all.
+function validCategory(category) {
+    return /^([A-Za-z][A-Za-z ]{0,39})?$/.test(String(category))
+}
+
 // People edit the file by hand too, so only the given values change, and
 // comments and everything else stay where they are.
-function mergeConfig(text, values) {
+function mergeConfig(text, given) {
+    const values = {}
+    for (const key of Object.keys(given))
+        if (validSetting(key, given[key])) values[key] = String(given[key])
     const lines = String(text) === "" ? [] : String(text).split("\n")
     if (lines.length && lines[lines.length - 1] === "") lines.pop()
     const written = {}

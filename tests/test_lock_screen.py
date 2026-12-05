@@ -58,10 +58,14 @@ echo "shell $*" >>"$FAKE_DIR/calls"
 [[ -n ${FAKE_DOWN:-} ]] && exit 1
 if [[ $1 == lock ]]; then
   case $2 in
-    isLocked) [[ -n ${FAKE_LOCKED:-} ]] && echo true || echo false ;;
+    isLocked)
+      [[ -n ${FAKE_NO_ANSWER:-} ]] && exit 1
+      [[ -n ${FAKE_LOCKED:-} ]] && echo true || echo false
+      ;;
     status)
       # A plugin that fails to load leaves nothing answering.
       [[ -n ${FAKE_BROKEN:-} ]] && jq -e --arg id "$FAKE_BROKEN" 'any(.plugins[]?; .id == $id)' "$config" >/dev/null && exit 1
+      [[ -n ${FAKE_ALL_BROKEN:-} ]] && exit 1
       # With FAKE_WRONG, the stock lock still holds the command whatever is enabled.
       [[ -n ${FAKE_WRONG:-} ]] && { echo '{"passwordPam": true}'; exit 0; }
       jq -c --arg aerial "$LOCK_ID" --arg explorer "$EXPLORER_ID" '
@@ -93,8 +97,10 @@ class LockScreenTests(unittest.TestCase):
         (self.fake / "calls").write_text("")
         self.bin = self.home / "bin"
         self.bin.mkdir()
+        # The compositor's answer: 0 locked, 1 unlocked, 2 can't tell.
         for name, script in (("omarchy", FAKE_OMARCHY), ("omarchy-shell", FAKE_SHELL), ("hyprctl", "#!/bin/sh\nexit 0\n"),
-                             ("notify-send", '#!/bin/sh\necho "notify $*" >>"$FAKE_DIR/calls"\n')):
+                             ("notify-send", '#!/bin/sh\necho "notify $*" >>"$FAKE_DIR/calls"\n'),
+                             ("omarchy-hyprland-session-locked", "#!/bin/sh\nexit ${FAKE_SESSION:-1}\n")):
             path = self.bin / name
             path.write_text(script)
             path.chmod(0o755)
@@ -391,6 +397,50 @@ class LockScreenTests(unittest.TestCase):
         self.assertIn("omarchy restart shell", message["message"])
         self.assertEqual(self.current(), "omarchy")
         self.assertNotIn(LOCK_ID, [entry["id"] for entry in self.read_config()["plugins"]])
+
+    def test_never_switches_when_it_cannot_tell_whether_the_session_is_locked(self):
+        for session in ("0", "2"):
+            result = self.use("aerial", FAKE_NO_ANSWER="1", FAKE_SESSION=session)
+            self.assertEqual(result.returncode, 1, session)
+            self.assertEqual(self.current(), "explorer", session)
+            self.assertFalse((self.plugins / LOCK_ID).exists(), session)
+
+    def test_with_no_lock_answering_the_compositor_decides(self):
+        # A lock that stopped loading answers nothing, and stock still has to come back.
+        self.use("aerial")
+        result = self.use("omarchy", FAKE_NO_ANSWER="1", FAKE_SESSION="1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.current(), "omarchy")
+
+    def test_when_no_lock_answers_after_a_failed_switch_it_says_so(self):
+        result = self.use("aerial", FAKE_ALL_BROKEN="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("aerial lock-screen recover", json.loads(result.stdout.splitlines()[-1])["message"])
+        self.assertIn("notify -u critical", (self.fake / "calls").read_text())
+
+    def test_installing_leaves_someone_elses_aerial_command_alone(self):
+        standard = self.standard_data()
+        bin_dir = self.home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "aerial").write_text("#!/bin/sh\n")
+        self.assertEqual(self.aerial("install", **standard).returncode, 0)
+        self.assertEqual((bin_dir / "aerial").read_text(), "#!/bin/sh\n")
+        self.assertEqual(self.aerial("uninstall", **standard).returncode, 0)
+        self.assertTrue((bin_dir / "aerial").exists())
+
+        (bin_dir / "aerial").unlink()
+        (bin_dir / "aerial").symlink_to("/usr/bin/true")
+        self.aerial("install", **standard)
+        self.aerial("uninstall", **standard)
+        self.assertEqual(os.readlink(bin_dir / "aerial"), "/usr/bin/true")
+
+    def test_installing_links_its_command_and_uninstalling_removes_only_that(self):
+        standard = self.standard_data()
+        link = self.home / ".local/bin/aerial"
+        self.assertEqual(self.aerial("install", **standard).returncode, 0)
+        self.assertEqual(link.resolve(), AERIAL.resolve())
+        self.assertEqual(self.aerial("uninstall", **standard).returncode, 0)
+        self.assertFalse(link.is_symlink())
 
     def test_explorer_settings_are_still_kept_after_a_failed_switch(self):
         self.use("aerial", FAKE_BROKEN=LOCK_ID)
