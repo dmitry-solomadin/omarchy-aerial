@@ -67,6 +67,9 @@ if [[ $1 == lock ]]; then
       # FAKE_BROKEN lists them, separated by commas.
       [[ -n ${FAKE_BROKEN:-} ]] && jq -e --arg ids "$FAKE_BROKEN" '($ids | split(",")) as $broken | any(.plugins[]?; .id as $id | $broken | index($id))' "$config" >/dev/null && exit 1
       [[ -n ${FAKE_ALL_BROKEN:-} ]] && exit 1
+      # With FAKE_NEEDS_GOOD, only a copy of Aerial's lock marked GOOD starts.
+      [[ -n ${FAKE_NEEDS_GOOD:-} && ! -e $HOME/.config/omarchy/plugins/$LOCK_ID/GOOD ]] &&
+        jq -e --arg id "$LOCK_ID" 'any(.plugins[]?; .id == $id)' "$config" >/dev/null && exit 1
       # With FAKE_WRONG, the stock lock still holds the command whatever is enabled.
       [[ -n ${FAKE_WRONG:-} ]] && { echo '{"passwordPam": true}'; exit 0; }
       jq -c --arg aerial "$LOCK_ID" --arg explorer "$EXPLORER_ID" '
@@ -452,6 +455,23 @@ class LockScreenTests(unittest.TestCase):
         self.assertEqual(link.resolve(), AERIAL.resolve())
         self.assertEqual(self.aerial("uninstall", **standard).returncode, 0)
         self.assertFalse(link.is_symlink())
+
+    def test_an_update_that_does_not_start_puts_the_working_copy_back(self):
+        self.use("aerial")
+        (self.plugins / LOCK_ID / "GOOD").write_text("")
+        result = self.aerial("install", FAKE_NEEDS_GOOD="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.plugins / LOCK_ID / "GOOD").exists(), "the working copy is back")
+        self.assertEqual(self.current(), "aerial")
+        self.assertFalse((self.plugins / f".{LOCK_ID}.kept").exists())
+
+    def test_an_update_that_starts_replaces_the_copy(self):
+        self.use("aerial")
+        (self.plugins / LOCK_ID / "GOOD").write_text("")
+        self.assertEqual(self.aerial("install").returncode, 0)
+        self.assertFalse((self.plugins / LOCK_ID / "GOOD").exists())
+        self.assertEqual(self.current(), "aerial")
+        self.assertFalse((self.plugins / f".{LOCK_ID}.kept").exists())
 
     def test_explorer_settings_are_still_kept_after_a_failed_switch(self):
         self.use("aerial", FAKE_BROKEN=LOCK_ID)
